@@ -13,13 +13,9 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
 
-    <!-- Location permissions required for Nearby discovery on Android 8 - 12 (API 26 - 32) -->
-    <uses-permission
-        android:name="android.permission.ACCESS_COARSE_LOCATION"
-        android:maxSdkVersion="32" />
-    <uses-permission
-        android:name="android.permission.ACCESS_FINE_LOCATION"
-        android:maxSdkVersion="32" />
+    <!-- Location permissions used by GPS sharing and Nearby discovery on Android 8 - 15 -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
 
     <!-- Android 12+ (API 31+) Bluetooth runtime permissions -->
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />

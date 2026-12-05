@@ -32,8 +32,9 @@ data class PermissionSnapshot(
  *
  * OEM fallback note (Android 13+):
  * HopLink declares `NEARBY_WIFI_DEVICES` and `BLUETOOTH_SCAN` with `neverForLocation`,
- * and sets `maxSdkVersion="32"` on `ACCESS_FINE_LOCATION` per Google's official guidance
- * so Android 13–15 users do NOT need to grant GPS location permission.
+ * requests the GPS location permissions separately from Nearby permissions when a user
+ * chooses to share their location. Nearby discovery itself does not request GPS access
+ * on Android 13–15.
  */
 class PermissionManager(private val context: Context) {
 

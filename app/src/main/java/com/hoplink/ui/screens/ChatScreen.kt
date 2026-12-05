@@ -1,5 +1,11 @@
 package com.hoplink.ui.screens
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -23,6 +29,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
@@ -37,11 +44,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -50,6 +60,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
@@ -60,6 +72,11 @@ import com.hoplink.domain.messaging.MeshPeerEntry
 import com.hoplink.domain.model.HopLinkConstants
 import com.hoplink.domain.model.MessageStatus
 import com.hoplink.domain.model.ServiceContacts
+import com.hoplink.location.LocationPayloadParser
+import com.hoplink.location.LocationProvider
+import com.hoplink.location.LocationUnavailableException
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -79,6 +96,34 @@ fun ChatScreen(
     onBack: () -> Unit
 ) {
     val selectedIds = remember(peerNodeId) { mutableStateListOf<String>() }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+    var acquiringLocation by remember { mutableStateOf(false) }
+    val locationProvider = remember(context) { LocationProvider(context) }
+    fun acquireAndSendLocation() {
+        scope.launch {
+            acquiringLocation = true
+            try {
+                val fix = locationProvider.getCurrentOrCached()
+                onSendMessage(LocationPayloadParser.encode(fix.latitude, fix.longitude, fix.isCached))
+            } catch (error: LocationUnavailableException) {
+                snackbarHostState.showSnackbar(error.message ?: "Unable to get a location fix.")
+            } catch (_: SecurityException) {
+                snackbarHostState.showSnackbar("Location permission is required to share your location.")
+            } catch (_: Exception) {
+                snackbarHostState.showSnackbar("Unable to get a location fix. Check Location settings and try again.")
+            } finally {
+                acquiringLocation = false
+            }
+        }
+    }
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (grants.values.any { it }) acquireAndSendLocation()
+        else scope.launch { snackbarHostState.showSnackbar("Location permission was denied.") }
+    }
     var showDeleteAll by remember { mutableStateOf(false) }
     val inSelection = selectedIds.isNotEmpty()
     var draftMessage by rememberSaveable(peerNodeId) { mutableStateOf("") }
@@ -128,6 +173,7 @@ fun ChatScreen(
     }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             if (inSelection) {
                 TopAppBar(
@@ -317,6 +363,23 @@ fun ChatScreen(
                     modifier = Modifier.weight(1f)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
+                IconButton(
+                    onClick = {
+                        val fine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                        val coarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                        if (fine || coarse) acquireAndSendLocation()
+                        else locationPermissionLauncher.launch(arrayOf(
+                            Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION
+                        ))
+                    },
+                    enabled = !acquiringLocation,
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    if (acquiringLocation) CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                    else Icon(Icons.Filled.LocationOn, contentDescription = "Send current location")
+                }
+                Spacer(modifier = Modifier.width(2.dp))
                 FilledIconButton(
                     onClick = {
                         val trimmed = draftMessage.trim()
@@ -344,6 +407,7 @@ private fun ChatMessageBubble(
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
+    val context = LocalContext.current
     val outgoing = message.isOutgoing
     val containerColor = if (outgoing) {
         MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
@@ -376,7 +440,23 @@ private fun ChatMessageBubble(
             modifier = Modifier.widthIn(max = 310.dp)
         ) {
             Column(modifier = Modifier.padding(start = 12.dp, end = 10.dp, top = 8.dp, bottom = 5.dp)) {
-                Text(text = message.text, style = MaterialTheme.typography.bodyMedium)
+                val location = LocationPayloadParser.parse(message.text)
+                if (location == null) {
+                    Text(text = message.text, style = MaterialTheme.typography.bodyMedium)
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("📍 Shared location${if (location.isCached) " (cached)" else ""}", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "${"%.6f".format(Locale.US, location.latitude)}, ${"%.6f".format(Locale.US, location.longitude)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        FilledTonalButton(onClick = {
+                            val mapUri = Uri.parse("geo:0,0?q=${location.latitude},${location.longitude}(HopLink%20Location)")
+                            context.startActivity(Intent(Intent.ACTION_VIEW, mapUri))
+                        }) { Text("Open in Maps") }
+                    }
+                }
                 Row(
                     modifier = Modifier.align(Alignment.End),
                     verticalAlignment = Alignment.CenterVertically,
@@ -392,6 +472,13 @@ private fun ChatMessageBubble(
                             overflow = TextOverflow.Clip
                         )
                     }
+                    Text(
+                        text = "${message.packetId.take(8)} • ttl ${message.ttl}",
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = contentColor.copy(alpha = 0.42f),
+                        maxLines = 1
+                    )
                     Text(
                         text = formatExactTime(message.createdAtMs),
                         fontSize = 10.sp,
