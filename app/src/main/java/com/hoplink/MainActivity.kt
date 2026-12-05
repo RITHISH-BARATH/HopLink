@@ -26,6 +26,8 @@ class MainActivity : ComponentActivity() {
 
         val app = application as HopLinkApp
         val identityRepo = app.identityRepository
+        val gatewayConfigStore = app.gatewayConfigStore
+        val internetGatewayPort = app.internetGatewayPort
         val connectionManager = app.connectionManager
         val permissionManager = app.permissionManager
         val messageRepository = app.messageRepository
@@ -33,6 +35,8 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val identity by identityRepo.identity.collectAsStateWithLifecycle()
+            val gatewayServerUrl by gatewayConfigStore.serverUrl.collectAsStateWithLifecycle()
+            val isGatewayOnline by internetGatewayPort.onlineState.collectAsStateWithLifecycle()
             val connectionUiState by connectionManager.uiState.collectAsStateWithLifecycle()
             val conversations by messageRepository.conversations.collectAsStateWithLifecycle()
             val meshPeers by messagingEngine.meshPeers.collectAsStateWithLifecycle()
@@ -55,8 +59,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Automatically prompt for Nearby permissions once onboarding finishes,
-            // or start mesh radios immediately if permissions are already granted.
             LaunchedEffect(identity.onboardingCompleted, permissionsGranted) {
                 if (identity.onboardingCompleted) {
                     if (permissionsGranted) {
@@ -72,6 +74,7 @@ class MainActivity : ComponentActivity() {
                 val observer = LifecycleEventObserver { _, event ->
                     if (event == Lifecycle.Event.ON_RESUME) {
                         permissionsGranted = permissionManager.hasAllRequiredPermissions()
+                        internetGatewayPort.refreshOnlineState()
                         if (permissionsGranted) {
                             connectionManager.ensureAutoMeshRunning()
                         }
@@ -87,6 +90,8 @@ class MainActivity : ComponentActivity() {
                     connectionUiState = connectionUiState,
                     conversations = conversations,
                     meshPeers = meshPeers,
+                    isInternetGatewayOnline = isGatewayOnline,
+                    gatewayServerUrl = gatewayServerUrl,
                     routingMetrics = routingMetrics,
                     storageQueues = storageQueues,
                     recentDiagnostics = recentDiagnostics,
@@ -103,12 +108,25 @@ class MainActivity : ComponentActivity() {
                         identityRepo.updateDisplayName(name)
                         messagingEngine.announcePresence(name)
                     },
+                    onSaveGatewayUrl = { newUrl ->
+                        gatewayConfigStore.updateServerUrl(newUrl)
+                    },
+                    onResetGatewayUrl = {
+                        gatewayConfigStore.resetToDefault()
+                    },
+                    onRefreshGatewayStatus = {
+                        internetGatewayPort.refreshOnlineState()
+                    },
                     onPermissionsGranted = {
                         permissionsGranted = permissionManager.hasAllRequiredPermissions()
                         connectionManager.ensureAutoMeshRunning()
                     },
                     onRefreshScan = { connectionManager.refreshDiscovery() },
-                    onRunMaintenanceNow = { connectionManager.ensureAutoMeshRunning(); messagingEngine.runMaintenanceTick() },
+                    onRunMaintenanceNow = {
+                        internetGatewayPort.refreshOnlineState()
+                        connectionManager.ensureAutoMeshRunning()
+                        messagingEngine.runMaintenanceTick()
+                    },
                     onDismissError = { connectionManager.clearError() },
                     onSendMessage = { recipientNodeId, text ->
                         messagingEngine.sendMessage(recipientNodeId, text)

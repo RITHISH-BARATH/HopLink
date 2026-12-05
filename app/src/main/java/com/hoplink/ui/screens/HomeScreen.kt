@@ -11,15 +11,21 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.LocalFireDepartment
+import androidx.compose.material.icons.filled.LocalPolice
+import androidx.compose.material.icons.filled.MedicalServices
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -34,6 +40,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -43,6 +50,7 @@ import com.hoplink.domain.messaging.MeshPeerEntry
 import com.hoplink.domain.model.MessageStatus
 import com.hoplink.domain.model.NodeIdentity
 import com.hoplink.domain.model.PeerNode
+import com.hoplink.domain.model.ServiceContacts
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -162,6 +170,43 @@ fun HomeScreen(
                 }
             }
 
+            // Built-in Service Contacts alongside regular peer chats
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text(
+                            text = "Services",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Routes directly when online or hops across nearby phones to an internet gateway.",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ServiceContacts.ALL.forEach { service ->
+                                AssistChip(
+                                    onClick = { onOpenChat(service.nodeId) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = serviceIconFor(service.nodeId),
+                                            contentDescription = service.displayName,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    label = { Text(service.displayName) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             if (connectedPeers.isNotEmpty()) {
                 item {
                     Card(modifier = Modifier.fillMaxWidth()) {
@@ -234,20 +279,20 @@ fun HomeScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 48.dp, horizontal = 16.dp),
+                            .padding(vertical = 32.dp, horizontal = 16.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = "No conversations yet",
+                            text = "No peer conversations yet",
                             style = MaterialTheme.typography.titleMedium
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "HopLink automatically connects to nearby phones running the app. Keep Bluetooth & Wi-Fi turned on.",
+                            text = "HopLink automatically connects to nearby phones running the app, or tap a service above anytime.",
                             style = MaterialTheme.typography.bodyMedium,
                             textAlign = TextAlign.Center
                         )
-                        Spacer(modifier = Modifier.height(16.dp))
+                        Spacer(modifier = Modifier.height(14.dp))
                         OutlinedButton(onClick = onOpenNearby) {
                             Text("View Nearby Mesh")
                         }
@@ -264,23 +309,32 @@ fun HomeScreen(
                     items = conversations,
                     key = { conv -> conv.peerNodeId }
                 ) { conv ->
+                    val isService = ServiceContacts.isServiceNodeId(conv.peerNodeId)
                     val isDirect = conv.peerNodeId in directIds
                     val meshEntry = meshHopByNodeId[conv.peerNodeId]
                     val routeBadge = when {
-                        isDirect -> "Connected"
-                        meshEntry != null -> "Mesh (${meshEntry.hopCount} relay hops)"
-                        else -> "Offline"
+                        isService -> "Service • Mesh / Internet Gateway"
+                        isDirect -> "#${conv.peerNodeId.take(8)} • Connected"
+                        meshEntry != null -> "#${conv.peerNodeId.take(8)} • Mesh (${meshEntry.hopCount} relay hops)"
+                        else -> "#${conv.peerNodeId.take(8)} • Offline"
                     }
                     ConversationRowCard(
                         summary = conv,
                         routeBadge = routeBadge,
-                        isReachable = isDirect || meshEntry != null,
+                        isReachable = isService || isDirect || meshEntry != null,
                         onClick = { onOpenChat(conv.peerNodeId) }
                     )
                 }
             }
         }
     }
+}
+
+private fun serviceIconFor(nodeId: String): ImageVector = when (nodeId) {
+    ServiceContacts.POLICE_NODE_ID -> Icons.Default.LocalPolice
+    ServiceContacts.AMBULANCE_NODE_ID -> Icons.Default.MedicalServices
+    ServiceContacts.FIRE_NODE_ID -> Icons.Default.LocalFireDepartment
+    else -> Icons.Default.LocalPolice
 }
 
 @Composable
@@ -301,7 +355,7 @@ private fun ConversationRowCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = summary.peerDisplayName,
+                    text = ServiceContacts.displayNameFor(summary.peerNodeId) ?: summary.peerDisplayName,
                     style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.weight(1f),
                     maxLines = 1,
@@ -315,7 +369,7 @@ private fun ConversationRowCard(
             }
             Spacer(modifier = Modifier.height(2.dp))
             Text(
-                text = "#${summary.peerNodeId.take(8)} • $routeBadge",
+                text = routeBadge,
                 style = MaterialTheme.typography.labelMedium,
                 fontFamily = FontFamily.Monospace,
                 color = if (isReachable) {

@@ -96,6 +96,15 @@ sealed interface RouteDecision {
     ) : RouteDecision
 
     /**
+     * Incoming `SOS` (`service:`) packet validated and marked seen so the engine can
+     * attempt online internet-gateway upload first, or delegate to offline mesh relay.
+     */
+    data class ServicePacketReceived(
+        val packet: MeshPacket,
+        val fromPeerNodeId: String
+    ) : RouteDecision
+
+    /**
      * Packet is addressed to another node and has been decremented/incremented and
      * scheduled for immediate forwarding to one or more eligible neighbors.
      *

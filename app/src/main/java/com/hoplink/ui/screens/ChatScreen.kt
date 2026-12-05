@@ -19,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -42,6 +43,7 @@ import com.hoplink.domain.messaging.ChatMessage
 import com.hoplink.domain.messaging.MeshPeerEntry
 import com.hoplink.domain.model.HopLinkConstants
 import com.hoplink.domain.model.MessageStatus
+import com.hoplink.domain.model.ServiceContacts
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -52,6 +54,7 @@ fun ChatScreen(
     peerNodeId: String,
     peerDisplayName: String,
     isPeerDirectlyConnected: Boolean,
+    isInternetGatewayOnline: Boolean,
     meshPeerEntry: MeshPeerEntry?,
     messages: List<ChatMessage>,
     onSendMessage: (String) -> Unit,
@@ -60,16 +63,25 @@ fun ChatScreen(
     var draftMessage by rememberSaveable(peerNodeId) { mutableStateOf("") }
     val listState = rememberLazyListState()
 
+    val isServiceContact = ServiceContacts.isServiceNodeId(peerNodeId)
+    val resolvedTitle = ServiceContacts.displayNameFor(peerNodeId) ?: peerDisplayName
+
     val draftBytes = draftMessage.encodeToByteArray().size
     val exceedsMaxBytes = draftBytes > HopLinkConstants.MAX_PAYLOAD_BYTES
 
     val routeSubtitle = when {
-        isPeerDirectlyConnected -> "Direct peer (1 link)"
+        isServiceContact && isInternetGatewayOnline ->
+            "Service • Direct internet gateway active"
+        isServiceContact ->
+            "Service • Routes across offline mesh to internet gateway"
+        isPeerDirectlyConnected ->
+            "#${peerNodeId.take(8)} • Direct peer (1 link)"
         meshPeerEntry != null && meshPeerEntry.hopCount >= 1 ->
-            "Multi-hop (${meshPeerEntry.hopCount} relay hop(s) / ${meshPeerEntry.linkCount} links)"
-        else -> "Store & forward / mesh relay"
+            "#${peerNodeId.take(8)} • Multi-hop (${meshPeerEntry.hopCount} relay hop(s) / ${meshPeerEntry.linkCount} links)"
+        else ->
+            "#${peerNodeId.take(8)} • Store & forward / mesh relay"
     }
-    val isReachableNow = isPeerDirectlyConnected || meshPeerEntry != null
+    val isReachableNow = isServiceContact || isPeerDirectlyConnected || meshPeerEntry != null
 
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
@@ -82,9 +94,9 @@ fun ChatScreen(
             TopAppBar(
                 title = {
                     Column {
-                        Text(peerDisplayName, style = MaterialTheme.typography.titleMedium)
+                        Text(resolvedTitle, style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "#${peerNodeId.take(8)} • $routeSubtitle",
+                            text = routeSubtitle,
                             style = MaterialTheme.typography.labelMedium,
                             color = if (isReachableNow) {
                                 MaterialTheme.colorScheme.primary
@@ -111,7 +123,25 @@ fun ChatScreen(
                 .padding(innerPadding)
                 .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
-            if (!isPeerDirectlyConnected) {
+            if (isServiceContact) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp)
+                ) {
+                    Text(
+                        text = if (isInternetGatewayOnline) {
+                            "Internet available on this phone — messages upload directly to the $resolvedTitle gateway."
+                        } else {
+                            "Offline mode — messages hop across nearby HopLink phones until an online gateway uploads them and returns an ACK."
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            } else if (!isPeerDirectlyConnected) {
                 Surface(
                     color = MaterialTheme.colorScheme.secondaryContainer,
                     shape = MaterialTheme.shapes.small,
@@ -146,7 +176,11 @@ fun ChatScreen(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Send an offline text message below. Status updates through Sending → Sent to peer → Relayed → Delivered ✓ (only after a genuine recipient ACK returns).",
+                        text = if (isServiceContact) {
+                            "Tap 'Send Help' for one-tap assistance or type a custom message to $resolvedTitle below."
+                        } else {
+                            "Send an offline text message below. Status updates to Delivered ✓ only after a genuine recipient ACK returns."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         textAlign = TextAlign.Center
                     )
@@ -177,6 +211,17 @@ fun ChatScreen(
                 )
             }
 
+            if (isServiceContact) {
+                FilledTonalButton(
+                    onClick = { onSendMessage(ServiceContacts.QUICK_HELP_TEXT) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                ) {
+                    Text("Send Help (\"${ServiceContacts.QUICK_HELP_TEXT}\")")
+                }
+            }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -186,7 +231,7 @@ fun ChatScreen(
                 OutlinedTextField(
                     value = draftMessage,
                     onValueChange = { draftMessage = it },
-                    placeholder = { Text("Message $peerDisplayName...") },
+                    placeholder = { Text("Message $resolvedTitle...") },
                     maxLines = 4,
                     isError = exceedsMaxBytes,
                     modifier = Modifier.weight(1f)

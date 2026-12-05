@@ -43,9 +43,12 @@ fun ConnectionStatusScreen(
     identity: NodeIdentity,
     uiState: ConnectionUiState,
     permissionManager: PermissionManager,
+    isInternetGatewayOnline: Boolean,
+    gatewayServerUrl: String,
     routingMetrics: RoutingMetrics,
     storageQueues: StorageQueueSnapshot,
     recentDiagnostics: List<RoutingDiagnosticEvent>,
+    onRefreshGatewayStatus: () -> Unit,
     onRunMaintenanceNow: () -> Unit
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -56,6 +59,7 @@ fun ConnectionStatusScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 permSnapshot = permissionManager.evaluate()
+                onRefreshGatewayStatus()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -103,12 +107,38 @@ fun ConnectionStatusScreen(
 
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
+                    Text("Internet Gateway Bridge", style = MaterialTheme.typography.titleMedium)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = if (isInternetGatewayOnline) {
+                            "Internet Gateway: Online (acting as service bridge)"
+                        } else {
+                            "Internet Gateway: Offline (relaying via Bluetooth/Wi-Fi mesh)"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (isInternetGatewayOnline) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Endpoint: $gatewayServerUrl",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp)) {
                     Text("Multi-Hop Routing Counters", style = MaterialTheme.typography.titleMedium)
                     Spacer(modifier = Modifier.height(8.dp))
                     Text("Packets Relayed: ${routingMetrics.relayedCount}")
                     Text("Duplicates Suppressed: ${routingMetrics.droppedDuplicatesCount}")
                     Text("TTL Exhausted Drops: ${routingMetrics.ttlExhaustedCount}")
-                    Text("Recipient ACKs Generated: ${routingMetrics.ackGeneratedCount}")
+                    Text("Recipient / Gateway ACKs Generated: ${routingMetrics.ackGeneratedCount}")
                     Text("Verified ACKs Returned: ${routingMetrics.ackReturnedCount}")
                 }
             }
@@ -199,9 +229,8 @@ fun ConnectionStatusScreen(
                     Text("Security & Limitations", style = MaterialTheme.typography.titleMedium)
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "• HopLink automatically establishes open mesh links with nearby HopLink nodes over Google Nearby Connections.\n" +
-                            "• Nearby Connections encrypts direct peer-to-peer radio links, but intermediate relay phones in multi-hop routing handle packet headers and payloads unless end-to-end encryption is added.\n" +
-                            "• HopLink does NOT implement application-level end-to-end encryption yet.",
+                        text = "• Regular peer-to-peer chats stay 100% offline across Google Nearby Connections; only built-in service contacts (Police, Ambulance, Fire) upload to the configured internet gateway when an online peer is reached.\n" +
+                            "• Nearby Connections encrypts direct peer-to-peer radio links, while HopLink does NOT implement application-level end-to-end encryption yet.",
                         style = MaterialTheme.typography.bodyMedium
                     )
                 }

@@ -1,42 +1,50 @@
 package com.hoplink.domain.routing
 
+import com.hoplink.domain.model.HopLinkConstants
+
 /**
  * Stateless multi-hop forwarding helper responsible for:
  * 1. Checking whether a packet has remaining hop budget (`ttl > 1`).
- * 2. Decrementing `ttl`, incrementing `hopCount`, and updating `lastHopNodeId`.
- * 3. Selecting loop-free target peers while honoring [NeighborFilter] and avoiding
- *    unnecessary broadcast when the final recipient is an eligible direct neighbor.
+ * 2. Decrementing `ttl`, incrementing `hopCount`, updating `lastHopNodeId`, and
+ *    appending the relay's display name to `hopPath` on `PacketType.SOS` packets.
+ * 3. Selecting loop-free target peers while honoring [NeighborFilter].
  */
 object MessageForwarder {
 
-    /**
-     * A packet that is NOT addressed to this node may only be forwarded when `ttl > 1`,
-     * ensuring the forwarded copy still has `ttl >= 1`.
-     */
     fun canForward(packet: MeshPacket): Boolean = packet.ttl > 1
 
-    fun prepareForwardedPacket(packet: MeshPacket, localNodeId: String): MeshPacket {
+    fun prepareForwardedPacket(
+        packet: MeshPacket,
+        localNodeId: String,
+        localDisplayName: String? = null
+    ): MeshPacket {
         require(canForward(packet)) {
             "Cannot forward packet ${packet.packetId} with ttl=${packet.ttl}"
         }
+
+        val updatedHopPath = if (
+            packet.type == PacketType.SOS &&
+            !localDisplayName.isNullOrBlank() &&
+            packet.hopPath.size < HopLinkConstants.MAX_TTL + 2
+        ) {
+            val cleanName = localDisplayName
+                .filter { ch -> ch >= ' ' && ch != '\u007f' }
+                .trim()
+                .take(HopLinkConstants.MAX_DISPLAY_NAME_LENGTH)
+                .ifEmpty { localNodeId.take(8) }
+            packet.hopPath + cleanName
+        } else {
+            packet.hopPath
+        }
+
         return packet.copy(
             ttl = packet.ttl - 1,
             hopCount = packet.hopCount + 1,
-            lastHopNodeId = localNodeId
+            lastHopNodeId = localNodeId,
+            hopPath = updatedHopPath
         )
     }
 
-    /**
-     * Selects eligible directly connected peer `nodeId`s to transmit [packet] to.
-     *
-     * Loop & broadcast controls:
-     * - Never sends to [localNodeId], any peer in [excludedNodeIds] (such as the
-     *   incoming peer we received the packet from), [MeshPacket.senderNodeId], or
-     *   [MeshPacket.lastHopNodeId].
-     * - Applies [neighborFilter].
-     * - If [MeshPacket.recipientNodeId] itself is among the eligible direct peers,
-     *   routes directly to that recipient instead of flooding unrelated peers.
-     */
     fun selectTargetPeers(
         localNodeId: String,
         packet: MeshPacket,

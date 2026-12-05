@@ -1,6 +1,7 @@
 package com.hoplink
 
 import android.app.Application
+import com.hoplink.data.local.GatewayConfigStore
 import com.hoplink.data.local.NodeIdentityStore
 import com.hoplink.data.local.db.HopLinkDatabase
 import com.hoplink.data.local.store.RoomForwardingQueueStore
@@ -12,6 +13,7 @@ import com.hoplink.domain.messaging.MeshMessagingEngine
 import com.hoplink.domain.messaging.MessageRepository
 import com.hoplink.domain.routing.MessageRouter
 import com.hoplink.domain.routing.NeighborFilter
+import com.hoplink.network.AndroidInternetGatewayPort
 import com.hoplink.network.ConnectionManager
 import com.hoplink.network.EndpointRegistry
 import com.hoplink.network.PermissionManager
@@ -23,10 +25,6 @@ import kotlinx.coroutines.launch
 
 /**
  * Application entry point holding app-scoped dependencies.
- *
- * Permanently configured with [NeighborFilter.ALLOW_ALL] for unrestricted automatic
- * mesh routing and backed by a single-threaded IO dispatcher (`dbWriteScope`) for
- * ordered, off-main-thread Room SQLite persistence.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class HopLinkApp : Application() {
@@ -39,6 +37,12 @@ class HopLinkApp : Application() {
         private set
 
     lateinit var identityRepository: NodeIdentityRepository
+        private set
+
+    lateinit var gatewayConfigStore: GatewayConfigStore
+        private set
+
+    lateinit var internetGatewayPort: AndroidInternetGatewayPort
         private set
 
     lateinit var endpointRegistry: EndpointRegistry
@@ -63,6 +67,8 @@ class HopLinkApp : Application() {
         super.onCreate()
         database = HopLinkDatabase.create(this)
         identityRepository = NodeIdentityStore(this)
+        gatewayConfigStore = GatewayConfigStore(this)
+        internetGatewayPort = AndroidInternetGatewayPort(this, gatewayConfigStore)
         endpointRegistry = EndpointRegistry()
         permissionManager = PermissionManager(this)
         connectionManager = ConnectionManager(
@@ -104,6 +110,7 @@ class HopLinkApp : Application() {
             router = messageRouter,
             messageRepository = roomMessageRepo,
             transport = connectionManager,
+            gatewayPort = internetGatewayPort,
             localDisplayNameProvider = { identityRepository.identity.value.displayName },
             enableBackgroundMaintenance = true,
             autoAnnounceOnPeerConnect = true,

@@ -3,6 +3,11 @@ package com.hoplink.domain.routing
 import com.hoplink.domain.model.HopLinkConstants
 import com.hoplink.domain.model.MessageStatus
 
+sealed interface ServicePacketCreationResult {
+    data class Created(val packet: MeshPacket) : ServicePacketCreationResult
+    data class Invalid(val reason: ValidationFailure) : ServicePacketCreationResult
+}
+
 /**
  * UI- and transport-independent multi-hop mesh routing engine for HopLink.
  */
@@ -89,6 +94,96 @@ class MessageRouter(
         )
         outboundMessageStore.saveNew(initialRecord)
 
+        return dispatchStoredOutboundLocked(packet, connectedPeerNodeIds, now)
+    }
+
+    /**
+     * Creates and registers an outbound `PacketType.SOS` packet addressed to a `service:`
+     * contact (`hopCount = 0`, `hopPath = listOf(senderDisplayName)`).
+     *
+     * Separating creation from mesh dispatch allows `MeshMessagingEngine` to attempt
+     * direct online gateway upload first (Stage 1) and fall back to [dispatchServicePacketToMesh]
+     * only if offline or if upload fails.
+     */
+    @Synchronized
+    fun createServicePacket(
+        recipientServiceId: String,
+        text: String,
+        senderDisplayName: String,
+        ttl: Int = defaultTtl,
+        expiryWindowMs: Long = defaultExpiryWindowMs,
+        maxRetries: Int = defaultMaxRetries,
+        retryIntervalMs: Long = defaultRetryIntervalMs
+    ): ServicePacketCreationResult {
+        val now = clock.nowMs()
+        val cleanName = sanitizeDisplayName(senderDisplayName)
+        val packet = MeshPacket(
+            packetId = packetIdGenerator.nextId(),
+            type = PacketType.SOS,
+            senderNodeId = localNodeId,
+            recipientNodeId = recipientServiceId,
+            payload = text,
+            ackForPacketId = null,
+            createdAtMs = now,
+            expiresAtMs = now + expiryWindowMs,
+            ttl = ttl,
+            hopCount = 0,
+            lastHopNodeId = localNodeId,
+            hopPath = listOf(cleanName)
+        )
+
+        val validation = PacketValidator.validate(packet, now)
+        if (validation is PacketValidationResult.Invalid) {
+            return ServicePacketCreationResult.Invalid(validation.reason)
+        }
+
+        seenPacketStore.markSeen(packet.packetId, packet.expiresAtMs)
+        outboundMessageStore.saveNew(
+            OutboundMessageRecord(
+                packet = packet,
+                status = MessageStatus.SENDING,
+                attemptCount = 0,
+                maxRetries = maxRetries,
+                retryIntervalMs = retryIntervalMs,
+                lastAttemptAtMs = null,
+                sentToPeerNodeIds = emptySet()
+            )
+        )
+        return ServicePacketCreationResult.Created(packet)
+    }
+
+    /**
+     * Marks a locally created `SOS` packet [MessageStatus.DELIVERED] after a successful
+     * Stage 1 direct internet gateway upload (`hopCount = 0`), without flooding Bluetooth.
+     */
+    @Synchronized
+    fun markDirectGatewayDelivered(packetId: String): OutboundMessageRecord? {
+        val now = clock.nowMs()
+        val updated = outboundMessageStore.markDirectGatewayDelivered(packetId, now) ?: return null
+        ackReturnedCount++
+        forwardingQueueStore.remove(packetId)
+        return updated
+    }
+
+    /**
+     * Dispatches a previously created `SOS` packet onto the offline Bluetooth/Wi-Fi mesh.
+     */
+    @Synchronized
+    fun dispatchServicePacketToMesh(
+        packetId: String,
+        connectedPeerNodeIds: Set<String>
+    ): OutboundSendResult {
+        val now = clock.nowMs()
+        val record = outboundMessageStore.get(packetId)
+            ?: return OutboundSendResult.Invalid(ValidationFailure.INVALID_PACKET_ID)
+        return dispatchStoredOutboundLocked(record.packet, connectedPeerNodeIds, now)
+    }
+
+    private fun dispatchStoredOutboundLocked(
+        packet: MeshPacket,
+        connectedPeerNodeIds: Set<String>,
+        nowMs: Long
+    ): OutboundSendResult {
         val targetPeers = MessageForwarder.selectTargetPeers(
             localNodeId = localNodeId,
             packet = packet,
@@ -104,16 +199,16 @@ class MessageRouter(
             )
         }
 
-        val updated = outboundMessageStore.markTransmitted(packet.packetId, targetPeers, now)
+        val updated = outboundMessageStore.markTransmitted(packet.packetId, targetPeers, nowMs)
         val status = updated?.status ?: MessageStatus.SENT_TO_PEER
 
-        if (recipientNodeId !in targetPeers) {
+        if (packet.recipientNodeId !in targetPeers) {
             forwardingQueueStore.upsert(
                 QueuedRelayEntry(
                     packet = packet,
                     excludedNodeIds = setOf(localNodeId),
                     sentToNodeIds = targetPeers,
-                    queuedAtMs = now
+                    queuedAtMs = nowMs
                 )
             )
         }
@@ -127,8 +222,7 @@ class MessageRouter(
     }
 
     /**
-     * Originates a TTL-bounded, deduplicated [PacketType.PEER_ANNOUNCE] packet so peers
-     * multiple hops away learn this node's `nodeId`, `displayName`, and hop distance.
+     * Originates a TTL-bounded, deduplicated [PacketType.PEER_ANNOUNCE] packet.
      */
     @Synchronized
     fun createPeerAnnounce(
@@ -138,11 +232,7 @@ class MessageRouter(
         expiryWindowMs: Long = HopLinkConstants.DEFAULT_ANNOUNCE_EXPIRY_MS
     ): OutboundSendResult {
         val now = clock.nowMs()
-        val sanitizedName = displayName
-            .filter { ch -> ch >= ' ' && ch != '\u007f' }
-            .trim()
-            .take(HopLinkConstants.MAX_DISPLAY_NAME_LENGTH)
-            .ifEmpty { localNodeId.take(8) }
+        val sanitizedName = sanitizeDisplayName(displayName)
 
         val packet = MeshPacket(
             packetId = packetIdGenerator.nextId(),
@@ -249,16 +339,25 @@ class MessageRouter(
             return RouteDecision.Dropped(packet.packetId, DropReason.DUPLICATE)
         }
 
-        // Case 0: Multi-hop PEER_ANNOUNCE discovery packet
+        // Multi-hop PEER_ANNOUNCE discovery packet
         if (packet.type == PacketType.PEER_ANNOUNCE) {
             return handlePeerAnnounce(fromPeerNodeId, packet, connectedPeerNodeIds, now)
+        }
+
+        // Service contact SOS packet -> hand off to engine for gateway check / offline relay
+        if (packet.type == PacketType.SOS) {
+            seenPacketStore.markSeen(packet.packetId, packet.expiresAtMs)
+            return RouteDecision.ServicePacketReceived(
+                packet = packet,
+                fromPeerNodeId = fromPeerNodeId
+            )
         }
 
         if (packet.type == PacketType.ACK && packet.ackForPacketId != null) {
             forwardingQueueStore.remove(packet.ackForPacketId)
         }
 
-        // Case 1: Addressed to THIS node
+        // Addressed to THIS node
         if (packet.recipientNodeId == localNodeId) {
             return when (packet.type) {
                 PacketType.TEXT -> {
@@ -266,36 +365,86 @@ class MessageRouter(
                     handleLocalTextDelivery(packet, connectedPeerNodeIds, now)
                 }
 
-                PacketType.ACK -> {
-                    handleLocalAckDelivery(packet, now)
-                }
+                PacketType.ACK -> handleLocalAckDelivery(packet, now)
 
-                PacketType.RELAYED -> {
-                    handleLocalRelayNotice(fromPeerNodeId, packet)
-                }
+                PacketType.RELAYED -> handleLocalRelayNotice(fromPeerNodeId, packet)
 
-                PacketType.PEER_ANNOUNCE -> {
-                    // Unreachable because PEER_ANNOUNCE is handled in Case 0 above.
+                PacketType.PEER_ANNOUNCE ->
                     handlePeerAnnounce(fromPeerNodeId, packet, connectedPeerNodeIds, now)
-                }
+
+                PacketType.SOS ->
+                    RouteDecision.ServicePacketReceived(packet, fromPeerNodeId)
             }
         }
 
-        // 1-hop RELAYED notices must never be forwarded across multiple hops.
         if (packet.type == PacketType.RELAYED) {
             ttlExhaustedCount++
             return RouteDecision.Dropped(packet.packetId, DropReason.TTL_EXHAUSTED)
         }
 
-        // Case 2: Addressed to ANOTHER node -> intermediate multi-hop forwarding
+        // Intermediate multi-hop forwarding for regular packets
         seenPacketStore.markSeen(packet.packetId, packet.expiresAtMs)
+        return forwardAcrossMeshLocked(
+            fromPeerNodeId = fromPeerNodeId,
+            packet = packet,
+            localDisplayName = null,
+            connectedPeerNodeIds = connectedPeerNodeIds,
+            nowMs = now
+        )
+    }
 
+    /**
+     * Generates a genuine return `ACK` packet addressed back to `servicePacket.senderNodeId`
+     * after this node successfully uploads [servicePacket] to the internet gateway (`HTTP 2xx`).
+     */
+    @Synchronized
+    fun createGatewayAckForServicePacket(
+        servicePacket: MeshPacket,
+        connectedPeerNodeIds: Set<String>
+    ): RouteDecision.DeliveredText {
+        val now = clock.nowMs()
+        forwardingQueueStore.remove(servicePacket.packetId)
+        return handleLocalTextDelivery(servicePacket, connectedPeerNodeIds, now)
+    }
+
+    /**
+     * Relays an incoming `PacketType.SOS` packet across the offline mesh when this node
+     * is offline (or when gateway upload failed), appending [localDisplayName] to `hopPath`.
+     */
+    @Synchronized
+    fun forwardServicePacketOffline(
+        fromPeerNodeId: String,
+        packet: MeshPacket,
+        localDisplayName: String,
+        connectedPeerNodeIds: Set<String>
+    ): RouteDecision {
+        val now = clock.nowMs()
+        return forwardAcrossMeshLocked(
+            fromPeerNodeId = fromPeerNodeId,
+            packet = packet,
+            localDisplayName = localDisplayName,
+            connectedPeerNodeIds = connectedPeerNodeIds,
+            nowMs = now
+        )
+    }
+
+    private fun forwardAcrossMeshLocked(
+        fromPeerNodeId: String,
+        packet: MeshPacket,
+        localDisplayName: String?,
+        connectedPeerNodeIds: Set<String>,
+        nowMs: Long
+    ): RouteDecision {
         if (!MessageForwarder.canForward(packet)) {
             ttlExhaustedCount++
             return RouteDecision.Dropped(packet.packetId, DropReason.TTL_EXHAUSTED)
         }
 
-        val forwardedPacket = MessageForwarder.prepareForwardedPacket(packet, localNodeId)
+        val forwardedPacket = MessageForwarder.prepareForwardedPacket(
+            packet = packet,
+            localNodeId = localNodeId,
+            localDisplayName = localDisplayName
+        )
         val excludedPeers = setOf(
             localNodeId,
             fromPeerNodeId,
@@ -317,7 +466,7 @@ class MessageRouter(
                     packet = forwardedPacket,
                     excludedNodeIds = excludedPeers,
                     sentToNodeIds = emptySet(),
-                    queuedAtMs = now
+                    queuedAtMs = nowMs
                 )
             )
             return RouteDecision.StoredForLaterForwarding(forwardedPacket)
@@ -329,18 +478,16 @@ class MessageRouter(
                     packet = forwardedPacket,
                     excludedNodeIds = excludedPeers,
                     sentToNodeIds = targetPeers,
-                    queuedAtMs = now
+                    queuedAtMs = nowMs
                 )
             )
         }
 
         relayedCount++
 
-        // If we are relaying a TEXT packet received directly from its original sender,
-        // prepare a lightweight 1-hop RELAYED receipt back to the sender so its UI can
-        // honestly transition from SENT_TO_PEER -> RELAYED (still awaiting final recipient ACK).
+        val isRelayableUserMsg = packet.type == PacketType.TEXT || packet.type == PacketType.SOS
         val relayNoticeCommand = if (
-            packet.type == PacketType.TEXT &&
+            isRelayableUserMsg &&
             fromPeerNodeId == packet.senderNodeId &&
             fromPeerNodeId in connectedPeerNodeIds &&
             neighborFilter.canCommunicate(localNodeId, fromPeerNodeId)
@@ -352,8 +499,8 @@ class MessageRouter(
                 recipientNodeId = packet.senderNodeId,
                 payload = "",
                 ackForPacketId = packet.packetId,
-                createdAtMs = now,
-                expiresAtMs = minOf(packet.expiresAtMs, now + 60_000L),
+                createdAtMs = nowMs,
+                expiresAtMs = minOf(packet.expiresAtMs, nowMs + 60_000L),
                 ttl = 1,
                 hopCount = 0,
                 lastHopNodeId = localNodeId
@@ -402,7 +549,6 @@ class MessageRouter(
             neighborFilter = neighborFilter
         )
 
-        // Cache active announce in store-and-forward so late-joining neighbors learn mesh peers too.
         forwardingQueueStore.upsert(
             QueuedRelayEntry(
                 packet = forwarded,
@@ -531,9 +677,6 @@ class MessageRouter(
         )
     }
 
-    /**
-     * Store-and-forward trigger called whenever a peer finishes connecting and authenticating.
-     */
     @Synchronized
     fun onPeerConnected(
         peerNodeId: String,
@@ -551,7 +694,6 @@ class MessageRouter(
 
         val commands = LinkedHashMap<Pair<String, String>, TransmitCommand>()
 
-        // 1. Flush offline-queued outbound messages (status == SENDING)
         for (record in outboundMessageStore.getAll()) {
             if (record.status == MessageStatus.SENDING && now < record.packet.expiresAtMs) {
                 val targets = MessageForwarder.selectTargetPeers(
@@ -581,7 +723,6 @@ class MessageRouter(
             }
         }
 
-        // 2. Flush buffered relay / ACK / PEER_ANNOUNCE packets eligible for this newly connected peer
         val pendingRelays = forwardingQueueStore.getPendingForPeer(peerNodeId, now)
         for (entry in pendingRelays) {
             commands[peerNodeId to entry.packet.packetId] =
@@ -597,9 +738,6 @@ class MessageRouter(
         return commands.values.toList()
     }
 
-    /**
-     * Periodic maintenance sweep for outbound message retries and packet expiry transitions.
-     */
     @Synchronized
     fun processRetriesAndExpiry(connectedPeerNodeIds: Set<String>): RetrySweepResult {
         val now = clock.nowMs()
@@ -646,11 +784,6 @@ class MessageRouter(
         )
     }
 
-    /**
-     * Records that a radio-level `sendBytes` attempt for [packetId] to [failedPeerNodeId]
-     * failed before delivery to that neighbor, allowing store-and-forward / retries to
-     * re-attempt or marking [MessageStatus.FAILED] if retries are exhausted.
-     */
     @Synchronized
     fun onTransmissionFailed(
         packetId: String,
@@ -664,10 +797,6 @@ class MessageRouter(
         return updated
     }
 
-    /**
-     * Purges expired entries across seen-packet history, store-and-forward queue, and
-     * active outbound messages.
-     */
     @Synchronized
     fun purgeExpired(): ExpiryCleanupSummary {
         val now = clock.nowMs()
@@ -682,5 +811,13 @@ class MessageRouter(
             purgedSeenPacketCount = purgedSeen,
             purgedForwardQueueCount = purgedForward
         )
+    }
+
+    private fun sanitizeDisplayName(raw: String): String {
+        return raw
+            .filter { ch -> ch >= ' ' && ch != '\u007f' }
+            .trim()
+            .take(HopLinkConstants.MAX_DISPLAY_NAME_LENGTH)
+            .ifEmpty { localNodeId.take(8) }
     }
 }

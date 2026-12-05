@@ -24,6 +24,7 @@ import com.hoplink.domain.messaging.MessageRepository
 import com.hoplink.domain.messaging.RoutingDiagnosticEvent
 import com.hoplink.domain.messaging.StorageQueueSnapshot
 import com.hoplink.domain.model.NodeIdentity
+import com.hoplink.domain.model.ServiceContacts
 import com.hoplink.domain.routing.RoutingMetrics
 import com.hoplink.network.ConnectionUiState
 import com.hoplink.network.PermissionManager
@@ -40,6 +41,8 @@ fun HopLinkNavHost(
     connectionUiState: ConnectionUiState,
     conversations: List<ConversationSummary>,
     meshPeers: List<MeshPeerEntry>,
+    isInternetGatewayOnline: Boolean,
+    gatewayServerUrl: String,
     routingMetrics: RoutingMetrics,
     storageQueues: StorageQueueSnapshot,
     recentDiagnostics: List<RoutingDiagnosticEvent>,
@@ -49,6 +52,9 @@ fun HopLinkNavHost(
     onRequestPermissions: () -> Unit,
     onCompleteOnboarding: (String) -> Unit,
     onUpdateDisplayName: (String) -> Unit,
+    onSaveGatewayUrl: (String) -> Boolean,
+    onResetGatewayUrl: () -> Unit,
+    onRefreshGatewayStatus: () -> Unit,
     onPermissionsGranted: () -> Unit,
     onRefreshScan: () -> Unit,
     onRunMaintenanceNow: () -> Unit,
@@ -149,9 +155,12 @@ fun HopLinkNavHost(
                     identity = identity,
                     uiState = connectionUiState,
                     permissionManager = permissionManager,
+                    isInternetGatewayOnline = isInternetGatewayOnline,
+                    gatewayServerUrl = gatewayServerUrl,
                     routingMetrics = routingMetrics,
                     storageQueues = storageQueues,
                     recentDiagnostics = recentDiagnostics,
+                    onRefreshGatewayStatus = onRefreshGatewayStatus,
                     onRunMaintenanceNow = onRunMaintenanceNow
                 )
             }
@@ -159,7 +168,10 @@ fun HopLinkNavHost(
             composable(HopLinkRoutes.SETTINGS) {
                 SettingsScreen(
                     identity = identity,
-                    onSaveDisplayName = onUpdateDisplayName
+                    gatewayServerUrl = gatewayServerUrl,
+                    onSaveDisplayName = onUpdateDisplayName,
+                    onSaveGatewayUrl = onSaveGatewayUrl,
+                    onResetGatewayUrl = onResetGatewayUrl
                 )
             }
 
@@ -176,7 +188,8 @@ fun HopLinkNavHost(
                 val connectedPeer = connectionUiState.connectedPeers.find { it.nodeId == peerNodeId }
                 val meshPeerEntry = meshPeers.find { it.nodeId == peerNodeId }
                 val disconnectedPeer = connectionUiState.disconnectedPeers.find { it.nodeId == peerNodeId }
-                val resolvedName = connectedPeer?.displayName
+                val resolvedName = ServiceContacts.displayNameFor(peerNodeId)
+                    ?: connectedPeer?.displayName
                     ?: meshPeerEntry?.displayName
                     ?: disconnectedPeer?.displayName
                     ?: messageRepository.getPeerDisplayName(peerNodeId)
@@ -186,6 +199,7 @@ fun HopLinkNavHost(
                     peerNodeId = peerNodeId,
                     peerDisplayName = resolvedName,
                     isPeerDirectlyConnected = connectedPeer != null,
+                    isInternetGatewayOnline = isInternetGatewayOnline,
                     meshPeerEntry = meshPeerEntry,
                     messages = messages,
                     onSendMessage = { text -> onSendMessage(peerNodeId, text) },

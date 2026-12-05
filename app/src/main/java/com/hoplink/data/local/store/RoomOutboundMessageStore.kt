@@ -91,6 +91,15 @@ class RoomOutboundMessageStore(
         return updated
     }
 
+    override fun markDirectGatewayDelivered(
+        packetId: String,
+        nowMs: Long
+    ): OutboundMessageRecord? {
+        val updated = cache.markDirectGatewayDelivered(packetId, nowMs) ?: return null
+        persistRecord(updated)
+        return updated
+    }
+
     override fun markFailed(packetId: String): OutboundMessageRecord? {
         val updated = cache.markFailed(packetId) ?: return null
         persistRecord(updated)

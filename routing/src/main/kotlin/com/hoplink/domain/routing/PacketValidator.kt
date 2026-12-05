@@ -1,6 +1,7 @@
 package com.hoplink.domain.routing
 
 import com.hoplink.domain.model.HopLinkConstants
+import com.hoplink.domain.model.ServiceContacts
 
 /**
  * Specific reason a [MeshPacket] or wire byte array failed validation.
@@ -21,6 +22,7 @@ enum class ValidationFailure {
     INVALID_ACK_REFERENCE,
     NON_EMPTY_ACK_PAYLOAD,
     INVALID_PEER_ANNOUNCE,
+    INVALID_HOP_PATH,
     INVALID_TIMESTAMPS,
     FUTURE_TIMESTAMP_SKEW,
     EXPIRY_WINDOW_TOO_LONG,
@@ -36,16 +38,19 @@ sealed interface PacketValidationResult {
 }
 
 /**
- * Strict, stateless validator for [MeshPacket] fields, sizes, TTL, hop count, and timestamps.
+ * Strict, stateless validator for [MeshPacket] fields, sizes, TTL, hop count, hopPath, and timestamps.
  */
 object PacketValidator {
+
+    private const val MAX_HOP_PATH_ENTRIES = HopLinkConstants.MAX_TTL + 2
 
     fun validate(packet: MeshPacket, nowMs: Long): PacketValidationResult {
         if (!isValidIdentifier(packet.packetId)) {
             return PacketValidationResult.Invalid(ValidationFailure.INVALID_PACKET_ID)
         }
         if (!isValidIdentifier(packet.senderNodeId) ||
-            packet.senderNodeId == HopLinkConstants.BROADCAST_NODE_ID
+            packet.senderNodeId == HopLinkConstants.BROADCAST_NODE_ID ||
+            ServiceContacts.isServiceNodeId(packet.senderNodeId)
         ) {
             return PacketValidationResult.Invalid(ValidationFailure.INVALID_SENDER_ID)
         }
@@ -55,19 +60,40 @@ object PacketValidator {
             return PacketValidationResult.Invalid(ValidationFailure.INVALID_LAST_HOP_ID)
         }
 
-        if (packet.type == PacketType.PEER_ANNOUNCE) {
-            if (packet.recipientNodeId != HopLinkConstants.BROADCAST_NODE_ID) {
-                return PacketValidationResult.Invalid(ValidationFailure.INVALID_RECIPIENT_ID)
+        when (packet.type) {
+            PacketType.PEER_ANNOUNCE -> {
+                if (packet.recipientNodeId != HopLinkConstants.BROADCAST_NODE_ID) {
+                    return PacketValidationResult.Invalid(ValidationFailure.INVALID_RECIPIENT_ID)
+                }
             }
-        } else {
-            if (!isValidIdentifier(packet.recipientNodeId) ||
-                packet.recipientNodeId == HopLinkConstants.BROADCAST_NODE_ID
-            ) {
-                return PacketValidationResult.Invalid(ValidationFailure.INVALID_RECIPIENT_ID)
+            PacketType.SOS -> {
+                if (!isValidIdentifier(packet.recipientNodeId) ||
+                    !ServiceContacts.isServiceNodeId(packet.recipientNodeId)
+                ) {
+                    return PacketValidationResult.Invalid(ValidationFailure.INVALID_RECIPIENT_ID)
+                }
             }
-            if (packet.senderNodeId == packet.recipientNodeId) {
-                return PacketValidationResult.Invalid(ValidationFailure.SELF_ADDRESSED)
+            else -> {
+                if (!isValidIdentifier(packet.recipientNodeId) ||
+                    packet.recipientNodeId == HopLinkConstants.BROADCAST_NODE_ID
+                ) {
+                    return PacketValidationResult.Invalid(ValidationFailure.INVALID_RECIPIENT_ID)
+                }
+                if (packet.senderNodeId == packet.recipientNodeId) {
+                    return PacketValidationResult.Invalid(ValidationFailure.SELF_ADDRESSED)
+                }
             }
+        }
+
+        // HopPath bounds check
+        if (packet.hopPath.size > MAX_HOP_PATH_ENTRIES ||
+            packet.hopPath.any { entry ->
+                entry.isBlank() ||
+                    entry.length > HopLinkConstants.MAX_DISPLAY_NAME_LENGTH ||
+                    !entry.valueHasNoControlChars()
+            }
+        ) {
+            return PacketValidationResult.Invalid(ValidationFailure.INVALID_HOP_PATH)
         }
 
         // TTL & hop count checks
@@ -97,7 +123,7 @@ object PacketValidator {
 
         // Packet-type-specific invariants
         when (packet.type) {
-            PacketType.TEXT -> {
+            PacketType.TEXT, PacketType.SOS -> {
                 if (packet.payload.isBlank()) {
                     return PacketValidationResult.Invalid(ValidationFailure.EMPTY_TEXT_PAYLOAD)
                 }

@@ -30,20 +30,31 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import com.hoplink.data.local.GatewayConfigStore
 import com.hoplink.domain.model.HopLinkConstants
 import com.hoplink.domain.model.NodeIdentity
+import com.hoplink.domain.model.ServiceContacts
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     identity: NodeIdentity,
-    onSaveDisplayName: (String) -> Unit
+    gatewayServerUrl: String,
+    onSaveDisplayName: (String) -> Unit,
+    onSaveGatewayUrl: (String) -> Boolean,
+    onResetGatewayUrl: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
     var editedName by rememberSaveable(identity.displayName) {
         mutableStateOf(identity.displayName)
     }
+    var editedGatewayUrl by rememberSaveable(gatewayServerUrl) {
+        mutableStateOf(gatewayServerUrl)
+    }
     var feedbackBanner by rememberSaveable { mutableStateOf<String?>(null) }
+    var gatewayFeedback by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val urlIsValid = GatewayConfigStore.isValidHttpUrl(editedGatewayUrl)
 
     Scaffold(
         topBar = {
@@ -128,6 +139,67 @@ fun SettingsScreen(
 
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
+                    Text("Internet Gateway Server", style = MaterialTheme.typography.titleMedium)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Used when an online HopLink phone bridges messages sent to Police, Ambulance, or Fire. Regular peer-to-peer chats always remain offline.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = editedGatewayUrl,
+                        onValueChange = {
+                            editedGatewayUrl = it
+                            gatewayFeedback = null
+                        },
+                        label = { Text("Gateway Server URL") },
+                        placeholder = { Text(ServiceContacts.DEFAULT_GATEWAY_URL) },
+                        isError = editedGatewayUrl.isNotBlank() && !urlIsValid,
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                val saved = onSaveGatewayUrl(editedGatewayUrl)
+                                gatewayFeedback = if (saved) {
+                                    "Gateway URL saved."
+                                } else {
+                                    "Enter a valid http:// or https:// URL."
+                                }
+                            },
+                            enabled = urlIsValid && editedGatewayUrl.trim() != gatewayServerUrl
+                        ) {
+                            Text("Save URL")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onResetGatewayUrl()
+                                editedGatewayUrl = ServiceContacts.DEFAULT_GATEWAY_URL
+                                gatewayFeedback = "Reset to default URL."
+                            },
+                            enabled = gatewayServerUrl != ServiceContacts.DEFAULT_GATEWAY_URL
+                        ) {
+                            Text("Reset Default")
+                        }
+                    }
+                    gatewayFeedback?.let { msg ->
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp)) {
                     Text("Automatic Mesh Networking", style = MaterialTheme.typography.titleMedium)
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
@@ -145,9 +217,9 @@ fun SettingsScreen(
                     Text("About HopLink", style = MaterialTheme.typography.titleMedium)
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "HopLink v0.1.0 • Native Android offline multi-hop messaging\n" +
-                            "Transport: Google Nearby Connections (P2P_CLUSTER)\n" +
-                            "Persistence: Local Room SQLite (hoplink.db, zero central server)",
+                        text = "HopLink v0.2.0 • Native Android offline multi-hop & service-gateway messaging\n" +
+                            "Transport: Google Nearby Connections (P2P_CLUSTER) + HTTPS Service Bridge\n" +
+                            "Persistence: Local Room SQLite (hoplink.db)",
                         style = MaterialTheme.typography.labelMedium
                     )
                 }

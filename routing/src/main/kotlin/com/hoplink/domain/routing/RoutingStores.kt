@@ -2,6 +2,7 @@ package com.hoplink.domain.routing
 
 import com.hoplink.domain.model.HopLinkConstants
 import com.hoplink.domain.model.MessageStatus
+import com.hoplink.domain.model.ServiceContacts
 
 /**
  * Tracks recently processed `packetId`s until their expiry time to suppress
@@ -74,6 +75,7 @@ interface OutboundMessageStore {
     fun revertPeerTransmissionFailure(packetId: String, failedPeerNodeId: String): OutboundMessageRecord?
     fun markRelayed(packetId: String): OutboundMessageRecord?
     fun markDelivered(packetId: String, ackPacket: MeshPacket, nowMs: Long): OutboundMessageRecord?
+    fun markDirectGatewayDelivered(packetId: String, nowMs: Long): OutboundMessageRecord?
     fun markFailed(packetId: String): OutboundMessageRecord?
     fun markExpiredSweep(nowMs: Long): List<OutboundMessageRecord>
 }
@@ -267,11 +269,21 @@ class InMemoryOutboundMessageStore : OutboundMessageStore {
         nowMs: Long
     ): OutboundMessageRecord? {
         val current = records[packetId] ?: return null
-        // Security check: only the intended final recipient can acknowledge delivery.
         if (ackPacket.type != PacketType.ACK || ackPacket.ackForPacketId != packetId) {
             return null
         }
-        if (ackPacket.senderNodeId != current.packet.recipientNodeId) {
+        val isServicePacket = current.packet.type == PacketType.SOS ||
+            ServiceContacts.isServiceNodeId(current.packet.recipientNodeId)
+        if (isServicePacket) {
+            // Any genuine online gateway peer (other than the sender itself) may return an ACK after HTTP 2xx upload.
+            if (ackPacket.senderNodeId.isBlank() ||
+                ackPacket.senderNodeId == current.packet.senderNodeId ||
+                ServiceContacts.isServiceNodeId(ackPacket.senderNodeId)
+            ) {
+                return null
+            }
+        } else if (ackPacket.senderNodeId != current.packet.recipientNodeId) {
+            // Security check for P2P chats: only the intended final recipient can acknowledge delivery.
             return null
         }
         if (current.status == MessageStatus.DELIVERED) {
@@ -282,6 +294,23 @@ class InMemoryOutboundMessageStore : OutboundMessageStore {
             deliveredAtMs = nowMs,
             ackPacketId = ackPacket.packetId,
             ackHopCount = ackPacket.hopCount
+        )
+        records[packetId] = updated
+        return updated
+    }
+
+    @Synchronized
+    override fun markDirectGatewayDelivered(
+        packetId: String,
+        nowMs: Long
+    ): OutboundMessageRecord? {
+        val current = records[packetId] ?: return null
+        if (current.status == MessageStatus.DELIVERED) return current
+        val updated = current.copy(
+            status = MessageStatus.DELIVERED,
+            deliveredAtMs = nowMs,
+            ackPacketId = "direct-gateway",
+            ackHopCount = 0
         )
         records[packetId] = updated
         return updated
