@@ -72,6 +72,24 @@ object PacketSerializer {
         }
     }
 
+    /**
+     * Decodes a locally persisted JSON packet from Room storage without rejecting
+     * packets that expired while the app was closed (so startup maintenance can
+     * transition them cleanly to `MessageStatus.EXPIRED`).
+     *
+     * NEVER use this for untrusted network bytes — always use [decodeAndValidate].
+     */
+    fun decodeStoredJson(jsonText: String): MeshPacket? {
+        if (jsonText.isBlank()) return null
+        return try {
+            wireJson.decodeFromString<MeshPacket>(jsonText)
+        } catch (_: SerializationException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
     private fun decodeStrictUtf8(bytes: ByteArray): String? {
         return try {
             val decoder = StandardCharsets.UTF_8.newDecoder()

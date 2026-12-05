@@ -64,6 +64,27 @@ class InMemoryMessageRepository : MessageRepository {
         }
     }
 
+    /**
+     * Atomically hydrates persisted peer names and messages on app startup without
+     * overwriting any newer live messages already in memory.
+     */
+    fun hydrateSnapshot(peerNames: Map<String, String>, messages: List<ChatMessage>) {
+        synchronized(lock) {
+            for ((nodeId, name) in peerNames) {
+                val cleaned = name.trim()
+                if (nodeId.isNotBlank() && cleaned.isNotEmpty() && !peerNamesByNodeId.containsKey(nodeId)) {
+                    peerNamesByNodeId[nodeId] = cleaned
+                }
+            }
+            for (msg in messages) {
+                if (!messagesByPacketId.containsKey(msg.packetId)) {
+                    messagesByPacketId[msg.packetId] = msg
+                }
+            }
+            publishSnapshotsLocked()
+        }
+    }
+
     override fun promoteToSentToPeer(packetId: String): ChatMessage? = synchronized(lock) {
         val existing = messagesByPacketId[packetId] ?: return null
         if (existing.status != MessageStatus.SENDING) {

@@ -39,7 +39,7 @@ class MeshMessagingEngine(
     private val clock: Clock = Clock.SYSTEM,
     enableBackgroundMaintenance: Boolean = true,
     private val autoAnnounceOnPeerConnect: Boolean = true,
-    private val maintenanceIntervalMs: Long = 5_000L
+    private val maintenanceIntervalMs: Long = 15_000L
 ) {
 
     private val stateLock = Any()
