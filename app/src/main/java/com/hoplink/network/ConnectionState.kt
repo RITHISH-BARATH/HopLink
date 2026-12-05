@@ -9,35 +9,21 @@ data class MeshRadioStatus(
     val isAdvertising: Boolean = false,
     val isDiscovering: Boolean = false,
     val connectedPeerCount: Int = 0,
-    val awaitingHandshakeCount: Int = 0,
-    val statusMessage: String = "Radios idle — tap Start Advertising & Discovery",
+    val connectingPeerCount: Int = 0,
+    val statusMessage: String = "Waiting for permissions to start offline mesh...",
     val lastError: String? = null
 )
 
 /**
- * A nearby endpoint found via `onEndpointFound` before connection/authentication.
+ * A nearby endpoint found via `onEndpointFound` while automatic connection setup proceeds.
  */
 data class DiscoveredPeerUi(
     val endpointId: String,
     val advertisedName: String,
     val displayName: String,
     val shortNodeTag: String?,
-    val requestInFlight: Boolean = false,
+    val connectionPhase: String = "Discovered",
     val discoveredAtMs: Long
-)
-
-/**
- * An initiated connection waiting for explicit user verification of the 4-digit
- * authentication code (`ConnectionInfo.authenticationDigits`) and mutual acceptance.
- */
-data class PendingConnectionApproval(
-    val endpointId: String,
-    val advertisedName: String,
-    val displayName: String,
-    val shortNodeTag: String?,
-    val authenticationDigits: String,
-    val isIncoming: Boolean,
-    val acceptedLocally: Boolean = false
 )
 
 /**
@@ -46,7 +32,6 @@ data class PendingConnectionApproval(
 data class ConnectionUiState(
     val radioStatus: MeshRadioStatus = MeshRadioStatus(),
     val discoveredEndpoints: List<DiscoveredPeerUi> = emptyList(),
-    val pendingApprovals: List<PendingConnectionApproval> = emptyList(),
     val connectedPeers: List<PeerNode> = emptyList(),
     val disconnectedPeers: List<PeerNode> = emptyList()
 )

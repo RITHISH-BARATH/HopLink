@@ -2,9 +2,19 @@ package com.hoplink
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hoplink.ui.navigation.HopLinkNavHost
 import com.hoplink.ui.theme.HopLinkTheme
@@ -16,7 +26,6 @@ class MainActivity : ComponentActivity() {
 
         val app = application as HopLinkApp
         val identityRepo = app.identityRepository
-        val demoConfigStore = app.demoNeighborConfigStore
         val connectionManager = app.connectionManager
         val permissionManager = app.permissionManager
         val messageRepository = app.messageRepository
@@ -24,7 +33,6 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val identity by identityRepo.identity.collectAsStateWithLifecycle()
-            val demoConfig by demoConfigStore.config.collectAsStateWithLifecycle()
             val connectionUiState by connectionManager.uiState.collectAsStateWithLifecycle()
             val conversations by messageRepository.conversations.collectAsStateWithLifecycle()
             val meshPeers by messagingEngine.meshPeers.collectAsStateWithLifecycle()
@@ -32,8 +40,45 @@ class MainActivity : ComponentActivity() {
             val storageQueues by messagingEngine.storageQueues.collectAsStateWithLifecycle()
             val recentDiagnostics by messagingEngine.recentDiagnostics.collectAsStateWithLifecycle()
 
-            val activeFilter = remember(demoConfig) {
-                demoConfigStore.buildFilter(demoConfig)
+            val lifecycleOwner = LocalLifecycleOwner.current
+            var permissionsGranted by remember {
+                mutableStateOf(permissionManager.hasAllRequiredPermissions())
+            }
+            var autoPromptedOnce by rememberSaveable { mutableStateOf(false) }
+
+            val permissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestMultiplePermissions()
+            ) {
+                permissionsGranted = permissionManager.hasAllRequiredPermissions()
+                if (permissionsGranted) {
+                    connectionManager.ensureAutoMeshRunning()
+                }
+            }
+
+            // Automatically prompt for Nearby permissions once onboarding finishes,
+            // or start mesh radios immediately if permissions are already granted.
+            LaunchedEffect(identity.onboardingCompleted, permissionsGranted) {
+                if (identity.onboardingCompleted) {
+                    if (permissionsGranted) {
+                        connectionManager.ensureAutoMeshRunning()
+                    } else if (!autoPromptedOnce) {
+                        autoPromptedOnce = true
+                        permissionLauncher.launch(permissionManager.permissionsToRequest())
+                    }
+                }
+            }
+
+            DisposableEffect(lifecycleOwner) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) {
+                        permissionsGranted = permissionManager.hasAllRequiredPermissions()
+                        if (permissionsGranted) {
+                            connectionManager.ensureAutoMeshRunning()
+                        }
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
             }
 
             HopLinkTheme {
@@ -44,36 +89,26 @@ class MainActivity : ComponentActivity() {
                     meshPeers = meshPeers,
                     routingMetrics = routingMetrics,
                     storageQueues = storageQueues,
-                    demoConfig = demoConfig,
-                    neighborFilter = activeFilter,
                     recentDiagnostics = recentDiagnostics,
                     messageRepository = messageRepository,
                     permissionManager = permissionManager,
-                    onCompleteOnboarding = { name -> identityRepo.completeOnboarding(name) },
+                    permissionsGranted = permissionsGranted,
+                    onRequestPermissions = {
+                        permissionLauncher.launch(permissionManager.permissionsToRequest())
+                    },
+                    onCompleteOnboarding = { name ->
+                        identityRepo.completeOnboarding(name)
+                    },
                     onUpdateDisplayName = { name ->
                         identityRepo.updateDisplayName(name)
                         messagingEngine.announcePresence(name)
                     },
-                    onUpdateDemoConfig = { enabled, allowedIds, roleHint ->
-                        app.updateDemoNeighborConfig(enabled, allowedIds, roleHint)
+                    onPermissionsGranted = {
+                        permissionsGranted = permissionManager.hasAllRequiredPermissions()
+                        connectionManager.ensureAutoMeshRunning()
                     },
-                    onAnnouncePresence = { messagingEngine.announcePresence() },
-                    onRunMaintenanceNow = { messagingEngine.runMaintenanceTick() },
-                    onStartRadios = { connectionManager.startMeshRadios() },
-                    onStopRadios = { connectionManager.stopMeshRadios() },
-                    onRestartDiscovery = { connectionManager.restartDiscovery() },
-                    onConnectEndpoint = { endpointId ->
-                        connectionManager.requestConnectionToDiscoveredPeer(endpointId)
-                    },
-                    onAcceptConnection = { endpointId ->
-                        connectionManager.acceptConnection(endpointId)
-                    },
-                    onRejectConnection = { endpointId ->
-                        connectionManager.rejectConnection(endpointId)
-                    },
-                    onDisconnectPeer = { nodeId ->
-                        connectionManager.disconnectPeer(nodeId)
-                    },
+                    onRefreshScan = { connectionManager.refreshDiscovery() },
+                    onRunMaintenanceNow = { connectionManager.ensureAutoMeshRunning(); messagingEngine.runMaintenanceTick() },
                     onDismissError = { connectionManager.clearError() },
                     onSendMessage = { recipientNodeId, text ->
                         messagingEngine.sendMessage(recipientNodeId, text)

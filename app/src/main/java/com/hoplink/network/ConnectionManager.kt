@@ -5,30 +5,36 @@ import com.google.android.gms.nearby.connection.ConnectionsStatusCodes
 import com.hoplink.domain.identity.NodeIdentityRepository
 import com.hoplink.domain.model.HopLinkConstants
 import com.hoplink.domain.model.PeerNode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlin.random.Random
 
 /**
- * Coordinates Google Nearby Connections lifecycle, collision-free peer connection
- * requests, 4-digit authenticated user approval, the post-`STATUS_OK` `HELLO`
- * (`endpointId <-> nodeId`) handshake, and raw byte delivery for Phase 4+ routing.
+ * Fully automatic Google Nearby Connections (`Strategy.P2P_CLUSTER`) mesh manager.
  *
- * Strict honesty rules enforced here:
- * 1. Advertising and discovery NEVER start unless [PermissionManager] confirms all
- *    required runtime permissions are granted.
- * 2. Discovered peers NEVER auto-connect on `onEndpointFound` (preventing simultaneous
- *    request collisions). Connections begin only on explicit user tap.
- * 3. Every connection requires explicit user approval via [acceptConnection] after
- *    reviewing `authenticationDigits`.
- * 4. A peer NEVER appears in `connectedPeers` until `onConnectionResult` returns
- *    `STATUS_OK` AND a valid `HELLO` handshake binds its persistent `nodeId`.
+ * Automatic mesh behavior:
+ * 1. Automatically starts simultaneous advertising and discovery once onboarding is
+ *    completed and runtime permissions are granted.
+ * 2. On `onEndpointFound`, automatically initiates connections using a deterministic
+ *    `nodeId` tie-breaker (`localShortTag < remoteShortTag` initiates immediately;
+ *    `localShortTag > remoteShortTag` waits passively with an asymmetric-discovery
+ *    fallback; unparseable tags use random jitter) to prevent connection collisions.
+ * 3. On `onConnectionInitiated`, immediately auto-accepts HopLink peer connections.
+ * 4. Marks a peer connected ONLY after `STATUS_OK` AND a verified `HELLO` handshake
+ *    bind its persistent `nodeId` in [EndpointRegistry].
  */
 class ConnectionManager(
     context: Context,
+    private val scope: CoroutineScope,
     private val identityRepository: NodeIdentityRepository,
     val endpointRegistry: EndpointRegistry,
     val permissionManager: PermissionManager
@@ -38,13 +44,17 @@ class ConnectionManager(
 
     private var isAdvertising = false
     private var isDiscovering = false
-    private var statusMessage = "Radios idle — tap Start Advertising & Discovery"
+    private var startingAdvertising = false
+    private var startingDiscovery = false
+    private var lastAdvertisedName: String? = null
+    private var statusMessage = "Waiting for permissions to start offline mesh..."
     private var lastError: String? = null
 
     private val discoveredByEndpoint = LinkedHashMap<String, DiscoveredPeerUi>()
     private val inFlightRequests = LinkedHashSet<String>()
-    private val pendingApprovalsByEndpoint = LinkedHashMap<String, PendingConnectionApproval>()
+    private val connectingEndpoints = LinkedHashSet<String>()
     private val awaitingHelloEndpoints = LinkedHashSet<String>()
+    private val scheduledConnectJobs = HashMap<String, Job>()
     private val preHelloAppFrameBuffer = LinkedHashMap<String, ArrayDeque<ByteArray>>()
 
     private val _uiState = MutableStateFlow(ConnectionUiState())
@@ -56,9 +66,13 @@ class ConnectionManager(
     private val _peerConnectedEvents = MutableSharedFlow<PeerNode>(extraBufferCapacity = 32)
     override val peerConnectedEvents: SharedFlow<PeerNode> = _peerConnectedEvents.asSharedFlow()
 
-    private val transportListener = object : NearbyConnectionsTransport.Listener {
+    private lateinit var transport: NearbyConnectionsTransport
+
+    private val transportListener: NearbyConnectionsTransport.Listener =
+        object : NearbyConnectionsTransport.Listener {
         override fun onAdvertisingStarted() {
             synchronized(lock) {
+                startingAdvertising = false
                 isAdvertising = true
                 lastError = null
                 refreshStatusMessageLocked()
@@ -68,8 +82,9 @@ class ConnectionManager(
 
         override fun onAdvertisingFailed(statusCode: Int, message: String) {
             synchronized(lock) {
+                startingAdvertising = false
                 isAdvertising = false
-                lastError = "Advertising failed: $message"
+                lastError = "Advertising error: $message"
                 refreshStatusMessageLocked()
                 publishStateLocked()
             }
@@ -77,6 +92,7 @@ class ConnectionManager(
 
         override fun onDiscoveryStarted() {
             synchronized(lock) {
+                startingDiscovery = false
                 isDiscovering = true
                 lastError = null
                 refreshStatusMessageLocked()
@@ -86,8 +102,9 @@ class ConnectionManager(
 
         override fun onDiscoveryFailed(statusCode: Int, message: String) {
             synchronized(lock) {
+                startingDiscovery = false
                 isDiscovering = false
-                lastError = "Discovery failed: $message"
+                lastError = "Discovery error: $message"
                 refreshStatusMessageLocked()
                 publishStateLocked()
             }
@@ -96,32 +113,50 @@ class ConnectionManager(
         override fun onEndpointFound(endpointId: String, endpointName: String, serviceId: String) {
             if (serviceId != HopLinkConstants.SERVICE_ID) return
             val parsed = AdvertisedEndpointCodec.decode(endpointName)
-            val localShortTag = identityRepository.identity.value.nodeId.take(8)
-            if (parsed.shortNodeTag != null && parsed.shortNodeTag == localShortTag) {
-                // Ignore accidental self-observation.
+            val localNodeId = identityRepository.identity.value.nodeId
+            val localShortTag = localNodeId.take(8).lowercase()
+            val remoteShortTag = parsed.shortNodeTag?.lowercase()
+
+            if (remoteShortTag != null && remoteShortTag == localShortTag) {
                 return
             }
 
             synchronized(lock) {
-                // Do not re-list endpoints already connected or mid-approval.
+                // Skip if this endpoint or persistent nodeId is already connected or connecting.
                 if (endpointRegistry.getNodeId(endpointId) != null) return
-                if (pendingApprovalsByEndpoint.containsKey(endpointId)) return
+                if (connectingEndpoints.contains(endpointId)) return
                 if (awaitingHelloEndpoints.contains(endpointId)) return
+                if (remoteShortTag != null && isShortTagAlreadyConnectedLocked(remoteShortTag)) {
+                    return
+                }
+
+                val tieDecision = AdvertisedEndpointCodec.shouldInitiateAutoConnect(
+                    localNodeId = localNodeId,
+                    remoteShortNodeTag = remoteShortTag
+                )
+                val phaseLabel = when (tieDecision) {
+                    true -> "Auto-connecting..."
+                    false -> "Awaiting peer link..."
+                    null -> "Auto-connecting..."
+                }
 
                 discoveredByEndpoint[endpointId] = DiscoveredPeerUi(
                     endpointId = endpointId,
                     advertisedName = endpointName,
                     displayName = parsed.displayName,
                     shortNodeTag = parsed.shortNodeTag,
-                    requestInFlight = inFlightRequests.contains(endpointId),
+                    connectionPhase = phaseLabel,
                     discoveredAtMs = System.currentTimeMillis()
                 )
                 publishStateLocked()
+
+                scheduleTieBrokenAutoConnectLocked(endpointId, remoteShortTag, tieDecision)
             }
         }
 
         override fun onEndpointLost(endpointId: String) {
             synchronized(lock) {
+                cancelScheduledConnectLocked(endpointId)
                 inFlightRequests.remove(endpointId)
                 discoveredByEndpoint.remove(endpointId)
                 publishStateLocked()
@@ -136,31 +171,41 @@ class ConnectionManager(
         ) {
             val parsed = AdvertisedEndpointCodec.decode(endpointName)
             synchronized(lock) {
+                cancelScheduledConnectLocked(endpointId)
                 inFlightRequests.remove(endpointId)
-                discoveredByEndpoint[endpointId]?.let { existing ->
-                    discoveredByEndpoint[endpointId] = existing.copy(requestInFlight = false)
-                }
+                connectingEndpoints.add(endpointId)
 
-                pendingApprovalsByEndpoint[endpointId] = PendingConnectionApproval(
-                    endpointId = endpointId,
-                    advertisedName = endpointName,
-                    displayName = parsed.displayName,
-                    shortNodeTag = parsed.shortNodeTag,
-                    authenticationDigits = authenticationDigits,
-                    isIncoming = isIncomingConnection,
-                    acceptedLocally = false
-                )
+                discoveredByEndpoint[endpointId]?.let { existing ->
+                    discoveredByEndpoint[endpointId] = existing.copy(
+                        connectionPhase = "Accepting link..."
+                    )
+                }
                 lastError = null
-                statusMessage = "Connection request with ${parsed.displayName} — verify 4-digit code"
+                statusMessage = "Establishing mesh link with ${parsed.displayName}..."
                 publishStateLocked()
             }
+
+            // Immediately auto-accept incoming & outgoing HopLink connections
+            transport.acceptConnection(
+                endpointId = endpointId,
+                onFailure = { _, msg ->
+                    synchronized(lock) {
+                        connectingEndpoints.remove(endpointId)
+                        lastError = "Auto-accept failed: $msg"
+                        refreshStatusMessageLocked()
+                        publishStateLocked()
+                        scheduleRetryIfStillDiscoveredLocked(endpointId)
+                    }
+                }
+            )
         }
 
         override fun onConnectionResult(endpointId: String, statusCode: Int, statusMessage: String) {
             var shouldSendHello = false
             synchronized(lock) {
+                cancelScheduledConnectLocked(endpointId)
                 inFlightRequests.remove(endpointId)
-                val approval = pendingApprovalsByEndpoint.remove(endpointId)
+                connectingEndpoints.remove(endpointId)
 
                 when (statusCode) {
                     ConnectionsStatusCodes.STATUS_OK -> {
@@ -169,27 +214,21 @@ class ConnectionManager(
                         if (endpointRegistry.getNodeId(endpointId) == null) {
                             awaitingHelloEndpoints.add(endpointId)
                             this@ConnectionManager.statusMessage =
-                                "Link established with ${approval?.displayName ?: endpointId} — exchanging nodeId..."
+                                "Verifying peer node identity..."
                         } else {
                             refreshStatusMessageLocked()
                         }
                         shouldSendHello = true
                     }
 
-                    ConnectionsStatusCodes.STATUS_CONNECTION_REJECTED -> {
-                        discoveredByEndpoint[endpointId]?.let { existing ->
-                            discoveredByEndpoint[endpointId] = existing.copy(requestInFlight = false)
-                        }
-                        lastError = "Connection rejected by ${approval?.displayName ?: "peer"}"
-                        refreshStatusMessageLocked()
-                    }
-
                     else -> {
                         discoveredByEndpoint[endpointId]?.let { existing ->
-                            discoveredByEndpoint[endpointId] = existing.copy(requestInFlight = false)
+                            discoveredByEndpoint[endpointId] = existing.copy(
+                                connectionPhase = "Retrying..."
+                            )
                         }
-                        lastError = "Connection failed: $statusMessage ($statusCode)"
                         refreshStatusMessageLocked()
+                        scheduleRetryIfStillDiscoveredLocked(endpointId)
                     }
                 }
                 publishStateLocked()
@@ -202,21 +241,25 @@ class ConnectionManager(
 
         override fun onDisconnected(endpointId: String) {
             synchronized(lock) {
+                cancelScheduledConnectLocked(endpointId)
                 inFlightRequests.remove(endpointId)
-                pendingApprovalsByEndpoint.remove(endpointId)
+                connectingEndpoints.remove(endpointId)
                 awaitingHelloEndpoints.remove(endpointId)
                 preHelloAppFrameBuffer.remove(endpointId)
 
-                // Unbind ONLY the temporary endpointId; PeerNode history for nodeId is preserved!
                 val disconnectedNodeId = endpointRegistry.unbindByEndpoint(endpointId)
                 val peerName = disconnectedNodeId?.let { endpointRegistry.getPeer(it)?.displayName }
                 statusMessage = if (peerName != null) {
-                    "$peerName disconnected"
+                    "$peerName moved out of range — auto-scanning"
                 } else {
-                    "Endpoint $endpointId disconnected"
+                    "Peer disconnected — auto-scanning"
                 }
+                refreshStatusMessageLocked()
                 publishStateLocked()
             }
+
+            // Ensure advertising & discovery continue running for automatic reconnection
+            ensureAutoMeshRunning()
         }
 
         override fun onBytesReceived(endpointId: String, bytes: ByteArray) {
@@ -224,125 +267,241 @@ class ConnectionManager(
                 is DecodedTransportFrame.Hello -> handleIncomingHello(endpointId, frame.handshake)
                 is DecodedTransportFrame.AppData -> handleIncomingAppData(endpointId, frame.payload)
                 is DecodedTransportFrame.Invalid -> {
-                    // Drop malformed or oversized frames silently without logging private data.
+                    // Drop malformed or oversized frames silently.
                 }
             }
         }
     }
 
-    private val transport = NearbyConnectionsTransport(context, transportListener)
+    init {
+        transport = NearbyConnectionsTransport(context, transportListener)
+
+        // Reactively start radios as soon as onboarding completes and update advertised name if edited
+        scope.launch {
+            identityRepository.identity.collect { identity ->
+                if (identity.onboardingCompleted) {
+                    val desiredName = AdvertisedEndpointCodec.encode(
+                        displayName = identity.displayName,
+                        nodeId = identity.nodeId
+                    )
+                    val shouldRestartAdvertising = synchronized(lock) {
+                        isAdvertising && lastAdvertisedName != null && lastAdvertisedName != desiredName
+                    }
+                    if (shouldRestartAdvertising) {
+                        restartAdvertisingWithLatestName()
+                    } else {
+                        ensureAutoMeshRunning()
+                    }
+                }
+            }
+        }
+
+        // Periodic self-healing watchdog for radios and pending discovered peers
+        scope.launch {
+            while (isActive) {
+                delay(AUTO_HEAL_INTERVAL_MS)
+                if (identityRepository.identity.value.onboardingCompleted) {
+                    ensureAutoMeshRunning()
+                    retryUnconnectedDiscoveredPeers()
+                }
+            }
+        }
+    }
 
     /**
-     * Starts simultaneous Nearby advertising and discovery using `Strategy.P2P_CLUSTER`
-     * after verifying all required runtime permissions.
+     * Automatically starts simultaneous advertising and discovery whenever onboarding is
+     * complete and all required Nearby permissions are granted. Safe to call repeatedly.
      */
-    fun startMeshRadios() {
+    fun ensureAutoMeshRunning() {
+        if (!identityRepository.identity.value.onboardingCompleted) return
+
         val snapshot = permissionManager.evaluate()
         if (!snapshot.allGranted) {
             synchronized(lock) {
-                lastError = snapshot.summaryMessage
-                statusMessage = "Grant Nearby permissions to start offline radios"
+                statusMessage = "Nearby permissions needed for automatic offline mesh"
                 publishStateLocked()
             }
             return
         }
 
-        val localAdvertisedName = currentAdvertisedName()
+        val advertisedName = currentAdvertisedName()
+        var needAdvertise = false
+        var needDiscover = false
+
         synchronized(lock) {
             lastError = if (snapshot.locationToggleRequiredAndOff) {
                 snapshot.summaryMessage
             } else {
-                null
+                lastError
             }
-            statusMessage = "Starting Nearby advertising & discovery..."
-            publishStateLocked()
-        }
-
-        transport.startAdvertising(localAdvertisedName)
-        transport.startDiscovery()
-    }
-
-    /**
-     * Stops advertising, discovery, and all active Nearby connections cleanly.
-     */
-    fun stopMeshRadios() {
-        transport.stopAll()
-        synchronized(lock) {
-            isAdvertising = false
-            isDiscovering = false
-            inFlightRequests.clear()
-            discoveredByEndpoint.clear()
-            pendingApprovalsByEndpoint.clear()
-            awaitingHelloEndpoints.clear()
-            preHelloAppFrameBuffer.clear()
-            endpointRegistry.clearActiveEndpoints()
-            lastError = null
-            statusMessage = "Radios stopped"
-            publishStateLocked()
-        }
-    }
-
-    /**
-     * Restarts discovery cleanly while preserving any active peer connections.
-     */
-    fun restartDiscovery() {
-        val snapshot = permissionManager.evaluate()
-        if (!snapshot.allGranted) {
-            synchronized(lock) {
-                lastError = snapshot.summaryMessage
+            if (!isAdvertising && !startingAdvertising) {
+                startingAdvertising = true
+                lastAdvertisedName = advertisedName
+                needAdvertise = true
+            }
+            if (!isDiscovering && !startingDiscovery) {
+                startingDiscovery = true
+                needDiscover = true
+            }
+            if (needAdvertise || needDiscover) {
+                refreshStatusMessageLocked()
                 publishStateLocked()
             }
+        }
+
+        if (needAdvertise) {
+            transport.startAdvertising(advertisedName)
+        }
+        if (needDiscover) {
+            transport.startDiscovery()
+        }
+    }
+
+    /**
+     * Refreshes Nearby discovery scan while keeping active mesh connections alive.
+     */
+    fun refreshDiscovery() {
+        val snapshot = permissionManager.evaluate()
+        if (!snapshot.allGranted) {
+            ensureAutoMeshRunning()
             return
         }
         transport.stopDiscovery()
         synchronized(lock) {
             isDiscovering = false
+            startingDiscovery = true
+            for (ep in discoveredByEndpoint.keys.toList()) {
+                cancelScheduledConnectLocked(ep)
+            }
             discoveredByEndpoint.clear()
             inFlightRequests.clear()
-            statusMessage = "Restarting discovery..."
+            statusMessage = "Refreshing nearby peer scan..."
             publishStateLocked()
         }
         transport.startDiscovery()
+        ensureAutoMeshRunning()
     }
 
-    /**
-     * User-initiated connection request to a discovered endpoint.
-     * Guards against duplicate in-flight requests and simultaneous connection collisions.
-     */
-    fun requestConnectionToDiscoveredPeer(endpointId: String) {
+    private fun restartAdvertisingWithLatestName() {
+        if (!permissionManager.hasAllRequiredPermissions()) return
+        val newName = currentAdvertisedName()
+        transport.stopAdvertising()
+        synchronized(lock) {
+            isAdvertising = false
+            startingAdvertising = true
+            lastAdvertisedName = newName
+            publishStateLocked()
+        }
+        transport.startAdvertising(newName)
+    }
+
+    private fun scheduleTieBrokenAutoConnectLocked(
+        endpointId: String,
+        remoteShortTag: String?,
+        tieDecision: Boolean?
+    ) {
+        if (scheduledConnectJobs.containsKey(endpointId)) return
+        if (inFlightRequests.contains(endpointId)) return
+        if (connectingEndpoints.contains(endpointId)) return
+        if (awaitingHelloEndpoints.contains(endpointId)) return
+        if (endpointRegistry.getNodeId(endpointId) != null) return
+
+        val delayMs = when (tieDecision) {
+            true -> INITIATOR_SETTLE_DELAY_MS
+            null -> Random.nextLong(FALLBACK_JITTER_MIN_MS, FALLBACK_JITTER_MAX_MS)
+            false -> PASSIVE_ASYMMETRIC_FALLBACK_MS + Random.nextLong(0L, 800L)
+        }
+
+        scheduledConnectJobs[endpointId] = scope.launch {
+            delay(delayMs)
+            attemptAutoRequestConnection(endpointId, remoteShortTag)
+        }
+    }
+
+    private fun scheduleRetryIfStillDiscoveredLocked(endpointId: String) {
+        if (!discoveredByEndpoint.containsKey(endpointId)) return
+        if (scheduledConnectJobs.containsKey(endpointId)) return
+
+        val remoteShortTag = discoveredByEndpoint[endpointId]?.shortNodeTag?.lowercase()
+        val retryDelay = Random.nextLong(RETRY_JITTER_MIN_MS, RETRY_JITTER_MAX_MS)
+        scheduledConnectJobs[endpointId] = scope.launch {
+            delay(retryDelay)
+            attemptAutoRequestConnection(endpointId, remoteShortTag)
+        }
+    }
+
+    private fun retryUnconnectedDiscoveredPeers() {
+        val localNodeId = identityRepository.identity.value.nodeId
+        synchronized(lock) {
+            val staleTags = mutableListOf<String>()
+            for ((endpointId, item) in discoveredByEndpoint.entries) {
+                val remoteTag = item.shortNodeTag?.lowercase()
+                if (remoteTag != null && isShortTagAlreadyConnectedLocked(remoteTag)) {
+                    staleTags.add(endpointId)
+                    continue
+                }
+                val tieDecision = AdvertisedEndpointCodec.shouldInitiateAutoConnect(
+                    localNodeId = localNodeId,
+                    remoteShortNodeTag = remoteTag
+                )
+                scheduleTieBrokenAutoConnectLocked(endpointId, remoteTag, tieDecision)
+            }
+            for (ep in staleTags) {
+                cancelScheduledConnectLocked(ep)
+                discoveredByEndpoint.remove(ep)
+            }
+            if (staleTags.isNotEmpty()) {
+                publishStateLocked()
+            }
+        }
+    }
+
+    private fun attemptAutoRequestConnection(endpointId: String, remoteShortTag: String?) {
         val localAdvertisedName = currentAdvertisedName()
         synchronized(lock) {
-            if (endpointId.isBlank()) return
+            scheduledConnectJobs.remove(endpointId)
+            if (!discoveredByEndpoint.containsKey(endpointId)) return
             if (inFlightRequests.contains(endpointId)) return
-            if (pendingApprovalsByEndpoint.containsKey(endpointId)) return
+            if (connectingEndpoints.contains(endpointId)) return
             if (awaitingHelloEndpoints.contains(endpointId)) return
             if (endpointRegistry.getNodeId(endpointId) != null) return
+            if (remoteShortTag != null && isShortTagAlreadyConnectedLocked(remoteShortTag)) {
+                discoveredByEndpoint.remove(endpointId)
+                publishStateLocked()
+                return
+            }
 
             inFlightRequests.add(endpointId)
             discoveredByEndpoint[endpointId]?.let { peer ->
-                discoveredByEndpoint[endpointId] = peer.copy(requestInFlight = true)
+                discoveredByEndpoint[endpointId] = peer.copy(
+                    connectionPhase = "Requesting link..."
+                )
             }
-            lastError = null
-            statusMessage = "Requesting connection..."
             publishStateLocked()
         }
 
         transport.requestConnection(
             localEndpointName = localAdvertisedName,
             endpointId = endpointId,
-            onFailure = { code, msg ->
+            onFailure = { code, _ ->
                 synchronized(lock) {
                     inFlightRequests.remove(endpointId)
-                    discoveredByEndpoint[endpointId]?.let { peer ->
-                        discoveredByEndpoint[endpointId] = peer.copy(requestInFlight = false)
-                    }
-                    lastError = when (code) {
-                        ConnectionsStatusCodes.STATUS_ALREADY_CONNECTED_TO_ENDPOINT ->
-                            "Already connected to this peer."
-                        ConnectionsStatusCodes.STATUS_ENDPOINT_IO_ERROR,
-                        ConnectionsStatusCodes.STATUS_OUT_OF_ORDER_API_CALL ->
-                            "Connection collision ($msg) — tap Connect on only ONE phone and retry."
-                        else -> "Connection request failed: $msg"
+                    when (code) {
+                        ConnectionsStatusCodes.STATUS_ALREADY_CONNECTED_TO_ENDPOINT -> {
+                            discoveredByEndpoint.remove(endpointId)
+                        }
+                        ConnectionsStatusCodes.STATUS_ENDPOINT_UNKNOWN -> {
+                            // Endpoint rotated or moved away; wait for fresh discovery
+                            discoveredByEndpoint.remove(endpointId)
+                        }
+                        else -> {
+                            discoveredByEndpoint[endpointId]?.let { peer ->
+                                discoveredByEndpoint[endpointId] = peer.copy(
+                                    connectionPhase = "Retrying..."
+                                )
+                            }
+                            scheduleRetryIfStillDiscoveredLocked(endpointId)
+                        }
                     }
                     refreshStatusMessageLocked()
                     publishStateLocked()
@@ -351,62 +510,13 @@ class ConnectionManager(
         )
     }
 
-    /**
-     * User tapped **Accept** after verifying the 4-digit authentication code.
-     */
-    fun acceptConnection(endpointId: String) {
-        synchronized(lock) {
-            val current = pendingApprovalsByEndpoint[endpointId] ?: return
-            if (current.acceptedLocally) return
-            pendingApprovalsByEndpoint[endpointId] = current.copy(acceptedLocally = true)
-            statusMessage = "Accepted ${current.displayName} — waiting for peer confirmation..."
-            publishStateLocked()
-        }
-
-        transport.acceptConnection(
-            endpointId = endpointId,
-            onFailure = { _, msg ->
-                synchronized(lock) {
-                    pendingApprovalsByEndpoint.remove(endpointId)
-                    lastError = "Failed to accept connection: $msg"
-                    refreshStatusMessageLocked()
-                    publishStateLocked()
-                }
-            }
-        )
+    private fun cancelScheduledConnectLocked(endpointId: String) {
+        scheduledConnectJobs.remove(endpointId)?.cancel()
     }
 
-    /**
-     * User tapped **Reject** on the connection approval dialog.
-     */
-    fun rejectConnection(endpointId: String) {
-        synchronized(lock) {
-            pendingApprovalsByEndpoint.remove(endpointId)
-            refreshStatusMessageLocked()
-            publishStateLocked()
-        }
-
-        transport.rejectConnection(
-            endpointId = endpointId,
-            onFailure = { _, msg ->
-                synchronized(lock) {
-                    lastError = "Reject failed: $msg"
-                    publishStateLocked()
-                }
-            }
-        )
-    }
-
-    /**
-     * Disconnects a currently connected peer by its persistent `nodeId`.
-     */
-    fun disconnectPeer(nodeId: String) {
-        val endpointId = endpointRegistry.getEndpointId(nodeId) ?: return
-        transport.disconnect(endpointId)
-        synchronized(lock) {
-            endpointRegistry.unbindByEndpoint(endpointId)
-            refreshStatusMessageLocked()
-            publishStateLocked()
+    private fun isShortTagAlreadyConnectedLocked(shortTagLower: String): Boolean {
+        return endpointRegistry.connectedNodeIds().any { connectedId ->
+            connectedId.lowercase().startsWith(shortTagLower)
         }
     }
 
@@ -421,12 +531,6 @@ class ConnectionManager(
 
     override fun getPeer(nodeId: String): PeerNode? = endpointRegistry.getPeer(nodeId)
 
-    /**
-     * Raw application byte transmission hook for Phase 4+ (`MessageRouter` + `PacketSerializer`).
-     *
-     * Resolves persistent [targetNodeId] to Nearby's active `endpointId` via [EndpointRegistry]
-     * and wraps [bytes] in a [TransportFrameCodec.FRAME_APP_DATA] frame.
-     */
     override fun sendBytes(
         targetNodeId: String,
         bytes: ByteArray,
@@ -469,7 +573,7 @@ class ConnectionManager(
                 synchronized(lock) {
                     awaitingHelloEndpoints.remove(endpointId)
                     preHelloAppFrameBuffer.remove(endpointId)
-                    lastError = "Identity handshake send failed: $msg"
+                    lastError = "Identity handshake failed: $msg"
                     refreshStatusMessageLocked()
                     publishStateLocked()
                 }
@@ -481,7 +585,6 @@ class ConnectionManager(
     private fun handleIncomingHello(endpointId: String, hello: HelloHandshake) {
         val localNodeId = identityRepository.identity.value.nodeId
         if (hello.nodeId == localNodeId) {
-            // Never allow binding to our own nodeId.
             transport.disconnect(endpointId)
             return
         }
@@ -489,8 +592,21 @@ class ConnectionManager(
         val boundPeer: PeerNode
         val bufferedFrames: List<ByteArray>
         synchronized(lock) {
+            cancelScheduledConnectLocked(endpointId)
+            inFlightRequests.remove(endpointId)
+            connectingEndpoints.remove(endpointId)
             awaitingHelloEndpoints.remove(endpointId)
             discoveredByEndpoint.remove(endpointId)
+
+            // Also remove any stale discovered entries matching this peer's short tag
+            val remoteShort = hello.nodeId.take(8).lowercase()
+            val matchingDiscovered = discoveredByEndpoint.entries
+                .filter { it.value.shortNodeTag?.lowercase() == remoteShort }
+                .map { it.key }
+            for (ep in matchingDiscovered) {
+                cancelScheduledConnectLocked(ep)
+                discoveredByEndpoint.remove(ep)
+            }
 
             boundPeer = endpointRegistry.bind(
                 endpointId = endpointId,
@@ -539,37 +655,37 @@ class ConnectionManager(
 
     private fun refreshStatusMessageLocked() {
         val connectedCount = endpointRegistry.connectedNodeIds().size
+        val connectingCount = connectingEndpoints.size + awaitingHelloEndpoints.size
         statusMessage = when {
-            connectedCount > 0 && (isAdvertising || isDiscovering) ->
-                "Connected to $connectedCount peer(s) • Radios active"
             connectedCount > 0 ->
-                "Connected to $connectedCount peer(s)"
+                "Mesh active • $connectedCount peer(s) connected"
+            connectingCount > 0 ->
+                "Establishing automatic link ($connectingCount)..."
             isAdvertising && isDiscovering ->
-                "Advertising & discovering nearby HopLink phones..."
-            isAdvertising ->
-                "Advertising active (discovery off)"
-            isDiscovering ->
-                "Discovering nearby HopLink phones..."
+                "Mesh active • Automatically discovering & connecting nearby phones"
+            startingAdvertising || startingDiscovery || isAdvertising || isDiscovering ->
+                "Starting automatic offline mesh radios..."
             else ->
-                "Radios idle — tap Start Advertising & Discovery"
+                "Waiting for Nearby permissions..."
         }
     }
 
     private fun publishStateLocked() {
         val connectedPeers = endpointRegistry.connectedPeers()
         val disconnectedPeers = endpointRegistry.disconnectedKnownPeers()
+        val activeConnecting =
+            inFlightRequests.size + connectingEndpoints.size + awaitingHelloEndpoints.size
 
         _uiState.value = ConnectionUiState(
             radioStatus = MeshRadioStatus(
                 isAdvertising = isAdvertising,
                 isDiscovering = isDiscovering,
                 connectedPeerCount = connectedPeers.size,
-                awaitingHandshakeCount = awaitingHelloEndpoints.size,
+                connectingPeerCount = activeConnecting,
                 statusMessage = statusMessage,
                 lastError = lastError
             ),
             discoveredEndpoints = discoveredByEndpoint.values.toList(),
-            pendingApprovals = pendingApprovalsByEndpoint.values.toList(),
             connectedPeers = connectedPeers,
             disconnectedPeers = disconnectedPeers
         )
@@ -577,5 +693,12 @@ class ConnectionManager(
 
     companion object {
         private const val MAX_PRE_HELLO_BUFFER_FRAMES = 8
+        private const val INITIATOR_SETTLE_DELAY_MS = 150L
+        private const val PASSIVE_ASYMMETRIC_FALLBACK_MS = 4_800L
+        private const val FALLBACK_JITTER_MIN_MS = 450L
+        private const val FALLBACK_JITTER_MAX_MS = 1_550L
+        private const val RETRY_JITTER_MIN_MS = 2_200L
+        private const val RETRY_JITTER_MAX_MS = 3_600L
+        private const val AUTO_HEAL_INTERVAL_MS = 8_000L
     }
 }

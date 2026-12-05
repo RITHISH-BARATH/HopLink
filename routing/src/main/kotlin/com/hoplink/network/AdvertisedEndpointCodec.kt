@@ -51,4 +51,29 @@ object AdvertisedEndpointCodec {
             shortNodeTag = null
         )
     }
+
+    /**
+     * Deterministic tie-breaker used by automatic peer connection to avoid simultaneous
+     * `requestConnection()` collisions when two HopLink phones discover each other at once.
+     *
+     * Returns:
+     * - `true` if `localShortTag < remoteShortTag` (this phone initiates immediately)
+     * - `false` if `localShortTag > remoteShortTag` (this phone waits for peer to initiate,
+     *   with a delayed fallback only if asymmetric discovery prevents the peer from connecting)
+     * - `null` if [remoteShortNodeTag] could not be parsed or tags collided (use random jitter)
+     */
+    fun shouldInitiateAutoConnect(
+        localNodeId: String,
+        remoteShortNodeTag: String?
+    ): Boolean? {
+        val localTag = localNodeId.trim().take(SHORT_TAG_CHARS).lowercase()
+        val remoteTag = remoteShortNodeTag?.trim()?.lowercase()
+        if (localTag.isEmpty() || remoteTag.isNullOrEmpty()) return null
+        val cmp = localTag.compareTo(remoteTag)
+        return when {
+            cmp < 0 -> true
+            cmp > 0 -> false
+            else -> null
+        }
+    }
 }

@@ -66,6 +66,28 @@ class NetworkHandshakeAndRegistryTest {
         val decoded = AdvertisedEndpointCodec.decode(encoded)
         assertEquals("Shreeyansh", decoded.displayName)
         assertEquals("8f4b2c19", decoded.shortNodeTag)
+
+        // Deterministic collision-free tie-breaker symmetry: exactly ONE side gets `true`
+        assertEquals(
+            true,
+            AdvertisedEndpointCodec.shouldInitiateAutoConnect(
+                localNodeId = "11223344-aaaa-bbbb-cccc-ddddeeeeffff",
+                remoteShortNodeTag = "8f4b2c19"
+            )
+        )
+        assertEquals(
+            false,
+            AdvertisedEndpointCodec.shouldInitiateAutoConnect(
+                localNodeId = "8f4b2c19-1111-2222-3333-444455556666",
+                remoteShortNodeTag = "11223344"
+            )
+        )
+        assertNull(
+            AdvertisedEndpointCodec.shouldInitiateAutoConnect(
+                localNodeId = "8f4b2c19-1111-2222-3333-444455556666",
+                remoteShortNodeTag = null
+            )
+        )
     }
 
     @Test

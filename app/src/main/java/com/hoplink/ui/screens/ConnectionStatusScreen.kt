@@ -28,7 +28,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.hoplink.data.local.DemoNeighborConfig
 import com.hoplink.domain.messaging.RoutingDiagnosticEvent
 import com.hoplink.domain.messaging.StorageQueueSnapshot
 import com.hoplink.domain.model.HopLinkConstants
@@ -46,7 +45,6 @@ fun ConnectionStatusScreen(
     permissionManager: PermissionManager,
     routingMetrics: RoutingMetrics,
     storageQueues: StorageQueueSnapshot,
-    demoConfig: DemoNeighborConfig,
     recentDiagnostics: List<RoutingDiagnosticEvent>,
     onRunMaintenanceNow: () -> Unit
 ) {
@@ -69,7 +67,7 @@ fun ConnectionStatusScreen(
 
     Scaffold(
         topBar = {
-            TopAppBar(title = { Text("Connection Status") })
+            TopAppBar(title = { Text("Mesh Status") })
         }
     ) { innerPadding ->
         Column(
@@ -86,7 +84,7 @@ fun ConnectionStatusScreen(
                     Spacer(modifier = Modifier.height(8.dp))
                     Text("Display Name: ${identity.displayName}", style = MaterialTheme.typography.bodyMedium)
                     Text(
-                        text = "Advertised Name: $advertisedTag",
+                        text = "Advertised Tag: $advertisedTag",
                         style = MaterialTheme.typography.bodyMedium,
                         fontFamily = FontFamily.Monospace
                     )
@@ -112,24 +110,12 @@ fun ConnectionStatusScreen(
                     Text("TTL Exhausted Drops: ${routingMetrics.ttlExhaustedCount}")
                     Text("Recipient ACKs Generated: ${routingMetrics.ackGeneratedCount}")
                     Text("Verified ACKs Returned: ${routingMetrics.ackReturnedCount}")
-                    Text("Blocked by Demo Filter: ${routingMetrics.blockedByFilterCount}")
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = if (demoConfig.enabled) {
-                            "Neighbor Policy: DEMO RESTRICTED (${demoConfig.allowedIdentifiers.size} allowed" +
-                                (demoConfig.roleHint?.let { ", $it" } ?: "") + ")"
-                        } else {
-                            "Neighbor Policy: ALLOW_ALL (normal mesh)"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
                 }
             }
 
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text("Room Storage & Store-and-Forward Queues", style = MaterialTheme.typography.titleMedium)
+                    Text("Local Storage & Store-and-Forward Queues", style = MaterialTheme.typography.titleMedium)
                     Spacer(modifier = Modifier.height(8.dp))
                     Text("Pending Outbound Messages (awaiting ACK): ${storageQueues.pendingOutboundCount}")
                     Text("Buffered Relay Queue (store-and-forward): ${storageQueues.bufferedRelayCount}")
@@ -166,11 +152,10 @@ fun ConnectionStatusScreen(
                             color = MaterialTheme.colorScheme.error
                         )
                     }
-                    Text("Advertising: ${if (radio.isAdvertising) "Active" else "Off"}")
-                    Text("Discovering: ${if (radio.isDiscovering) "Active" else "Off"}")
-                    Text("Verified Connected Peers: ${radio.connectedPeerCount}")
-                    Text("Pending Identity Handshakes: ${radio.awaitingHandshakeCount}")
-                    Text("Discovered Unconnected Endpoints: ${uiState.discoveredEndpoints.size}")
+                    Text("Advertising: ${if (radio.isAdvertising) "Active" else "Inactive"}")
+                    Text("Discovering: ${if (radio.isDiscovering) "Active" else "Inactive"}")
+                    Text("Connected Peers: ${radio.connectedPeerCount}")
+                    Text("Linking / Handshaking Peers: ${radio.connectingPeerCount}")
                     Spacer(modifier = Modifier.height(6.dp))
                     Text("Status: ${radio.statusMessage}", style = MaterialTheme.typography.labelMedium)
                     radio.lastError?.let { err ->
@@ -214,7 +199,7 @@ fun ConnectionStatusScreen(
                     Text("Security & Limitations", style = MaterialTheme.typography.titleMedium)
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "• Connections require manual verification of Google Nearby's 4-digit authentication code on both phones.\n" +
+                        text = "• HopLink automatically establishes open mesh links with nearby HopLink nodes over Google Nearby Connections.\n" +
                             "• Nearby Connections encrypts direct peer-to-peer radio links, but intermediate relay phones in multi-hop routing handle packet headers and payloads unless end-to-end encryption is added.\n" +
                             "• HopLink does NOT implement application-level end-to-end encryption yet.",
                         style = MaterialTheme.typography.bodyMedium

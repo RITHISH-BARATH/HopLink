@@ -1,7 +1,6 @@
 package com.hoplink
 
 import android.app.Application
-import com.hoplink.data.local.DemoNeighborConfigStore
 import com.hoplink.data.local.NodeIdentityStore
 import com.hoplink.data.local.db.HopLinkDatabase
 import com.hoplink.data.local.store.RoomForwardingQueueStore
@@ -12,6 +11,7 @@ import com.hoplink.domain.identity.NodeIdentityRepository
 import com.hoplink.domain.messaging.MeshMessagingEngine
 import com.hoplink.domain.messaging.MessageRepository
 import com.hoplink.domain.routing.MessageRouter
+import com.hoplink.domain.routing.NeighborFilter
 import com.hoplink.network.ConnectionManager
 import com.hoplink.network.EndpointRegistry
 import com.hoplink.network.PermissionManager
@@ -24,9 +24,9 @@ import kotlinx.coroutines.launch
 /**
  * Application entry point holding app-scoped dependencies.
  *
- * Uses a single-threaded IO dispatcher (`dbWriteScope`) for Room writes and startup
- * hydration so SQLite operations never run on the main thread and always preserve
- * strict FIFO write ordering (`INSERT` before `UPDATE` / `DELETE`).
+ * Permanently configured with [NeighborFilter.ALLOW_ALL] for unrestricted automatic
+ * mesh routing and backed by a single-threaded IO dispatcher (`dbWriteScope`) for
+ * ordered, off-main-thread Room SQLite persistence.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class HopLinkApp : Application() {
@@ -39,9 +39,6 @@ class HopLinkApp : Application() {
         private set
 
     lateinit var identityRepository: NodeIdentityRepository
-        private set
-
-    lateinit var demoNeighborConfigStore: DemoNeighborConfigStore
         private set
 
     lateinit var endpointRegistry: EndpointRegistry
@@ -66,11 +63,11 @@ class HopLinkApp : Application() {
         super.onCreate()
         database = HopLinkDatabase.create(this)
         identityRepository = NodeIdentityStore(this)
-        demoNeighborConfigStore = DemoNeighborConfigStore(this)
         endpointRegistry = EndpointRegistry()
         permissionManager = PermissionManager(this)
         connectionManager = ConnectionManager(
             context = this,
+            scope = appScope,
             identityRepository = identityRepository,
             endpointRegistry = endpointRegistry,
             permissionManager = permissionManager
@@ -100,7 +97,7 @@ class HopLinkApp : Application() {
             seenPacketStore = roomSeenStore,
             forwardingQueueStore = roomForwardingStore,
             outboundMessageStore = roomOutboundStore,
-            neighborFilter = demoNeighborConfigStore.buildFilter()
+            neighborFilter = NeighborFilter.ALLOW_ALL
         )
         messagingEngine = MeshMessagingEngine(
             scope = appScope,
@@ -109,10 +106,11 @@ class HopLinkApp : Application() {
             transport = connectionManager,
             localDisplayNameProvider = { identityRepository.identity.value.displayName },
             enableBackgroundMaintenance = true,
-            maintenanceIntervalMs = 15_000L
+            autoAnnounceOnPeerConnect = true,
+            maintenanceIntervalMs = 15_000L,
+            presenceAnnounceIntervalMs = 30_000L
         )
 
-        // Hydrate all Room-backed stores off the main thread at startup and clean up expired rows.
         dbWriteScope.launch {
             val nowMs = System.currentTimeMillis()
             roomSeenStore.hydrateFromDatabase(nowMs)
@@ -121,18 +119,5 @@ class HopLinkApp : Application() {
             roomMessageRepo.hydrateFromDatabase()
             messagingEngine.runMaintenanceTick()
         }
-    }
-
-    fun updateDemoNeighborConfig(
-        enabled: Boolean,
-        allowedIdentifiers: Set<String>,
-        roleHint: String?
-    ) {
-        demoNeighborConfigStore.update(
-            enabled = enabled,
-            allowedIdentifiers = allowedIdentifiers,
-            roleHint = roleHint
-        )
-        messagingEngine.updateNeighborFilter(demoNeighborConfigStore.buildFilter())
     }
 }

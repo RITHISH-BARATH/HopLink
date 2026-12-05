@@ -40,9 +40,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.hoplink.data.local.DemoNeighborConfig
+import com.hoplink.domain.messaging.MeshPeerEntry
 import com.hoplink.domain.model.PeerNode
-import com.hoplink.domain.routing.NeighborFilter
 import com.hoplink.network.ConnectionUiState
 import com.hoplink.network.DiscoveredPeerUi
 import com.hoplink.network.PermissionManager
@@ -50,16 +49,11 @@ import com.hoplink.network.PermissionManager
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NearbyDevicesScreen(
-    localNodeId: String,
     uiState: ConnectionUiState,
-    demoConfig: DemoNeighborConfig,
-    neighborFilter: NeighborFilter,
+    meshPeers: List<MeshPeerEntry>,
     permissionManager: PermissionManager,
-    onStartRadios: () -> Unit,
-    onStopRadios: () -> Unit,
-    onRestartDiscovery: () -> Unit,
-    onConnectEndpoint: (String) -> Unit,
-    onDisconnectPeer: (String) -> Unit,
+    onPermissionsGranted: () -> Unit,
+    onRefreshScan: () -> Unit,
     onOpenChat: (String) -> Unit,
     onDismissError: () -> Unit
 ) {
@@ -74,12 +68,18 @@ fun NearbyDevicesScreen(
     ) {
         askedAtLeastOnce = true
         permissionSnapshot = permissionManager.evaluate()
+        if (permissionSnapshot.allGranted) {
+            onPermissionsGranted()
+        }
     }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 permissionSnapshot = permissionManager.evaluate()
+                if (permissionSnapshot.allGranted) {
+                    onPermissionsGranted()
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -88,11 +88,21 @@ fun NearbyDevicesScreen(
         }
     }
 
-    val radiosActive = uiState.radioStatus.isAdvertising || uiState.radioStatus.isDiscovering
+    val directIds = uiState.connectedPeers.map { it.nodeId }.toSet()
+    val multiHopPeers = meshPeers.filter { it.nodeId !in directIds && it.hopCount >= 1 }
 
     Scaffold(
         topBar = {
-            TopAppBar(title = { Text("Nearby Devices") })
+            TopAppBar(
+                title = { Text("Nearby Mesh") },
+                actions = {
+                    if (permissionSnapshot.allGranted) {
+                        TextButton(onClick = onRefreshScan) {
+                            Text("Refresh")
+                        }
+                    }
+                }
+            )
         }
     ) { innerPadding ->
         LazyColumn(
@@ -102,28 +112,6 @@ fun NearbyDevicesScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            if (demoConfig.enabled) {
-                item {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.secondaryContainer
-                        )
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text(
-                                text = "Demo Neighbor Filter Active",
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Text(
-                                text = "Radio links remain real, but packets only exchange with your ${demoConfig.allowedIdentifiers.size} selected neighbor(s) in Settings.",
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                        }
-                    }
-                }
-            }
-
             if (!permissionSnapshot.allGranted) {
                 item {
                     Card(
@@ -139,7 +127,7 @@ fun NearbyDevicesScreen(
                             )
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "HopLink needs local Bluetooth / Wi-Fi permissions (${permissionSnapshot.missingFriendlyNames.joinToString()}) to discover and connect to nearby phones without internet.",
+                                text = "Grant ${permissionSnapshot.missingFriendlyNames.joinToString()} so HopLink can automatically discover and connect to nearby phones without internet.",
                                 style = MaterialTheme.typography.bodyMedium
                             )
                             Spacer(modifier = Modifier.height(12.dp))
@@ -203,13 +191,13 @@ fun NearbyDevicesScreen(
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text(
-                            text = "Offline Radio Controls (P2P_CLUSTER)",
+                            text = "Automatic Offline Mesh",
                             style = MaterialTheme.typography.titleMedium
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "Advertising: ${if (uiState.radioStatus.isAdvertising) "Active" else "Off"} • " +
-                                "Discovering: ${if (uiState.radioStatus.isDiscovering) "Active" else "Off"}",
+                            text = "Advertising: ${if (uiState.radioStatus.isAdvertising) "Active" else "Starting"} • " +
+                                "Discovering: ${if (uiState.radioStatus.isDiscovering) "Active" else "Starting"}",
                             style = MaterialTheme.typography.bodyMedium
                         )
                         Spacer(modifier = Modifier.height(4.dp))
@@ -235,38 +223,6 @@ fun NearbyDevicesScreen(
                                 }
                             }
                         }
-
-                        Spacer(modifier = Modifier.height(12.dp))
-                        if (!radiosActive) {
-                            Button(
-                                onClick = {
-                                    permissionSnapshot = permissionManager.evaluate()
-                                    onStartRadios()
-                                },
-                                enabled = permissionSnapshot.allGranted,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Start Advertising & Discovery")
-                            }
-                        } else {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = onRestartDiscovery,
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Restart Scan")
-                                }
-                                OutlinedButton(
-                                    onClick = onStopRadios,
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Stop Radios")
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -281,10 +237,10 @@ fun NearbyDevicesScreen(
             if (uiState.connectedPeers.isEmpty()) {
                 item {
                     Text(
-                        text = if (uiState.radioStatus.awaitingHandshakeCount > 0) {
-                            "Verifying peer nodeId handshake (${uiState.radioStatus.awaitingHandshakeCount})..."
+                        text = if (uiState.radioStatus.connectingPeerCount > 0) {
+                            "Automatically linking with nearby HopLink node (${uiState.radioStatus.connectingPeerCount})..."
                         } else {
-                            "No verified peers connected yet."
+                            "Scanning automatically — nearby HopLink phones will connect on their own."
                         },
                         style = MaterialTheme.typography.bodyMedium
                     )
@@ -294,48 +250,62 @@ fun NearbyDevicesScreen(
                     items = uiState.connectedPeers,
                     key = { peer -> "connected-${peer.nodeId}" }
                 ) { peer ->
-                    val allowedByFilter = neighborFilter.canCommunicate(localNodeId, peer.nodeId)
                     ConnectedPeerCard(
                         peer = peer,
-                        allowedByDemoFilter = allowedByFilter,
-                        onOpenChat = { onOpenChat(peer.nodeId) },
-                        onDisconnect = { onDisconnectPeer(peer.nodeId) }
+                        onOpenChat = { onOpenChat(peer.nodeId) }
                     )
                 }
             }
 
-            item {
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Discovered Nearby (${uiState.discoveredEndpoints.size})",
-                    style = MaterialTheme.typography.titleMedium
-                )
-                Text(
-                    text = "Tip: To avoid collisions, tap Connect on only ONE of the two phones.",
-                    style = MaterialTheme.typography.labelMedium
-                )
-            }
-
-            if (uiState.discoveredEndpoints.isEmpty()) {
+            if (multiHopPeers.isNotEmpty()) {
                 item {
+                    Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = if (uiState.radioStatus.isDiscovering) {
-                            "Scanning for nearby phones running HopLink..."
-                        } else {
-                            "Start Advertising & Discovery on two phones to find peers."
-                        },
-                        style = MaterialTheme.typography.bodyMedium
+                        text = "Multi-Hop Mesh Nodes (${multiHopPeers.size})",
+                        style = MaterialTheme.typography.titleMedium
                     )
                 }
-            } else {
+                items(
+                    items = multiHopPeers,
+                    key = { entry -> "mesh-${entry.nodeId}" }
+                ) { entry ->
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(entry.displayName, style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    text = "#${entry.nodeId.take(8)} • ${entry.hopCount} relay hop(s) (${entry.linkCount} links)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Button(onClick = { onOpenChat(entry.nodeId) }) {
+                                Text("Chat")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (uiState.discoveredEndpoints.isNotEmpty()) {
+                item {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Discovered & Linking (${uiState.discoveredEndpoints.size})",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                }
                 items(
                     items = uiState.discoveredEndpoints,
                     key = { item -> "disc-${item.endpointId}" }
                 ) { endpoint ->
-                    DiscoveredPeerCard(
-                        peer = endpoint,
-                        onConnect = { onConnectEndpoint(endpoint.endpointId) }
-                    )
+                    DiscoveredPeerCard(peer = endpoint)
                 }
             }
 
@@ -343,7 +313,7 @@ fun NearbyDevicesScreen(
                 item {
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Previously Connected (${uiState.disconnectedPeers.size})",
+                        text = "Recently Seen (${uiState.disconnectedPeers.size})",
                         style = MaterialTheme.typography.titleMedium
                     )
                 }
@@ -360,7 +330,7 @@ fun NearbyDevicesScreen(
                                 fontFamily = FontFamily.Monospace
                             )
                             Text(
-                                text = "Status: Disconnected (nodeId preserved for reconnection)",
+                                text = "Out of direct range — will reconnect automatically",
                                 style = MaterialTheme.typography.labelMedium
                             )
                         }
@@ -374,9 +344,7 @@ fun NearbyDevicesScreen(
 @Composable
 private fun ConnectedPeerCard(
     peer: PeerNode,
-    allowedByDemoFilter: Boolean,
-    onOpenChat: () -> Unit,
-    onDisconnect: () -> Unit
+    onOpenChat: () -> Unit
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -384,45 +352,36 @@ private fun ConnectedPeerCard(
             containerColor = MaterialTheme.colorScheme.primaryContainer
         )
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Text(
-                text = peer.displayName,
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onPrimaryContainer
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "Verified Node ID: ${peer.nodeId}",
-                style = MaterialTheme.typography.labelMedium,
-                fontFamily = FontFamily.Monospace,
-                color = MaterialTheme.colorScheme.onPrimaryContainer
-            )
-            if (!allowedByDemoFilter) {
-                Spacer(modifier = Modifier.height(4.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Direct packets blocked by Demo Neighbor Filter (multi-hop only)",
+                    text = peer.displayName,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "Node: #${peer.nodeId.take(8)} • Connected",
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.error
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
                 )
             }
-            Spacer(modifier = Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = onOpenChat) {
-                    Text("Open Chat")
-                }
-                OutlinedButton(onClick = onDisconnect) {
-                    Text("Disconnect")
-                }
+            Spacer(modifier = Modifier.width(8.dp))
+            Button(onClick = onOpenChat) {
+                Text("Chat")
             }
         }
     }
 }
 
 @Composable
-private fun DiscoveredPeerCard(
-    peer: DiscoveredPeerUi,
-    onConnect: () -> Unit
-) {
+private fun DiscoveredPeerCard(peer: DiscoveredPeerUi) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
@@ -433,20 +392,11 @@ private fun DiscoveredPeerCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(peer.displayName, style = MaterialTheme.typography.titleMedium)
                 Text(
-                    text = buildString {
-                        append("Advertised: ${peer.advertisedName}")
-                        append(" • ep:${peer.endpointId}")
-                    },
+                    text = "${peer.advertisedName} • ${peer.connectionPhase}",
                     style = MaterialTheme.typography.labelMedium,
-                    fontFamily = FontFamily.Monospace
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.primary
                 )
-            }
-            Spacer(modifier = Modifier.width(8.dp))
-            Button(
-                onClick = onConnect,
-                enabled = !peer.requestInFlight
-            ) {
-                Text(if (peer.requestInFlight) "Requesting..." else "Connect")
             }
         }
     }

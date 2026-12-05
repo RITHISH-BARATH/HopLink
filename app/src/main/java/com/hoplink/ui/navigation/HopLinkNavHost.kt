@@ -18,18 +18,15 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
-import com.hoplink.data.local.DemoNeighborConfig
 import com.hoplink.domain.messaging.ConversationSummary
 import com.hoplink.domain.messaging.MeshPeerEntry
 import com.hoplink.domain.messaging.MessageRepository
 import com.hoplink.domain.messaging.RoutingDiagnosticEvent
 import com.hoplink.domain.messaging.StorageQueueSnapshot
 import com.hoplink.domain.model.NodeIdentity
-import com.hoplink.domain.routing.NeighborFilter
 import com.hoplink.domain.routing.RoutingMetrics
 import com.hoplink.network.ConnectionUiState
 import com.hoplink.network.PermissionManager
-import com.hoplink.ui.components.ConnectionApprovalDialog
 import com.hoplink.ui.screens.ChatScreen
 import com.hoplink.ui.screens.ConnectionStatusScreen
 import com.hoplink.ui.screens.HomeScreen
@@ -45,23 +42,16 @@ fun HopLinkNavHost(
     meshPeers: List<MeshPeerEntry>,
     routingMetrics: RoutingMetrics,
     storageQueues: StorageQueueSnapshot,
-    demoConfig: DemoNeighborConfig,
-    neighborFilter: NeighborFilter,
     recentDiagnostics: List<RoutingDiagnosticEvent>,
     messageRepository: MessageRepository,
     permissionManager: PermissionManager,
+    permissionsGranted: Boolean,
+    onRequestPermissions: () -> Unit,
     onCompleteOnboarding: (String) -> Unit,
     onUpdateDisplayName: (String) -> Unit,
-    onUpdateDemoConfig: (Boolean, Set<String>, String?) -> Unit,
-    onAnnouncePresence: () -> Unit,
+    onPermissionsGranted: () -> Unit,
+    onRefreshScan: () -> Unit,
     onRunMaintenanceNow: () -> Unit,
-    onStartRadios: () -> Unit,
-    onStopRadios: () -> Unit,
-    onRestartDiscovery: () -> Unit,
-    onConnectEndpoint: (String) -> Unit,
-    onAcceptConnection: (String) -> Unit,
-    onRejectConnection: (String) -> Unit,
-    onDisconnectPeer: (String) -> Unit,
     onDismissError: () -> Unit,
     onSendMessage: (String, String) -> Unit
 ) {
@@ -74,14 +64,6 @@ fun HopLinkNavHost(
         HopLinkRoutes.HOME
     } else {
         HopLinkRoutes.ONBOARDING
-    }
-
-    connectionUiState.pendingApprovals.firstOrNull()?.let { pending ->
-        ConnectionApprovalDialog(
-            approval = pending,
-            onAccept = onAcceptConnection,
-            onReject = onRejectConnection
-        )
     }
 
     Scaffold(
@@ -131,8 +113,8 @@ fun HopLinkNavHost(
                     conversations = conversations,
                     connectedPeers = connectionUiState.connectedPeers,
                     meshPeers = meshPeers,
-                    demoConfig = demoConfig,
-                    neighborFilter = neighborFilter,
+                    permissionsGranted = permissionsGranted,
+                    onRequestPermissions = onRequestPermissions,
                     onOpenChat = { peerNodeId ->
                         navController.navigate(HopLinkRoutes.chatRoute(peerNodeId))
                     },
@@ -144,23 +126,17 @@ fun HopLinkNavHost(
                             launchSingleTop = true
                             restoreState = true
                         }
-                    },
-                    onAnnouncePresence = onAnnouncePresence
+                    }
                 )
             }
 
             composable(HopLinkRoutes.NEARBY) {
                 NearbyDevicesScreen(
-                    localNodeId = identity.nodeId,
                     uiState = connectionUiState,
-                    demoConfig = demoConfig,
-                    neighborFilter = neighborFilter,
+                    meshPeers = meshPeers,
                     permissionManager = permissionManager,
-                    onStartRadios = onStartRadios,
-                    onStopRadios = onStopRadios,
-                    onRestartDiscovery = onRestartDiscovery,
-                    onConnectEndpoint = onConnectEndpoint,
-                    onDisconnectPeer = onDisconnectPeer,
+                    onPermissionsGranted = onPermissionsGranted,
+                    onRefreshScan = onRefreshScan,
                     onOpenChat = { peerNodeId ->
                         navController.navigate(HopLinkRoutes.chatRoute(peerNodeId))
                     },
@@ -175,7 +151,6 @@ fun HopLinkNavHost(
                     permissionManager = permissionManager,
                     routingMetrics = routingMetrics,
                     storageQueues = storageQueues,
-                    demoConfig = demoConfig,
                     recentDiagnostics = recentDiagnostics,
                     onRunMaintenanceNow = onRunMaintenanceNow
                 )
@@ -184,13 +159,7 @@ fun HopLinkNavHost(
             composable(HopLinkRoutes.SETTINGS) {
                 SettingsScreen(
                     identity = identity,
-                    demoConfig = demoConfig,
-                    connectedPeers = connectionUiState.connectedPeers,
-                    disconnectedPeers = connectionUiState.disconnectedPeers,
-                    meshPeers = meshPeers,
-                    onSaveDisplayName = onUpdateDisplayName,
-                    onUpdateDemoConfig = onUpdateDemoConfig,
-                    onAnnouncePresence = onAnnouncePresence
+                    onSaveDisplayName = onUpdateDisplayName
                 )
             }
 
@@ -205,8 +174,6 @@ fun HopLinkNavHost(
                 val messages by messagesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
                 val connectedPeer = connectionUiState.connectedPeers.find { it.nodeId == peerNodeId }
-                val isDirectAllowed = connectedPeer != null &&
-                    neighborFilter.canCommunicate(identity.nodeId, peerNodeId)
                 val meshPeerEntry = meshPeers.find { it.nodeId == peerNodeId }
                 val disconnectedPeer = connectionUiState.disconnectedPeers.find { it.nodeId == peerNodeId }
                 val resolvedName = connectedPeer?.displayName
@@ -218,7 +185,7 @@ fun HopLinkNavHost(
                 ChatScreen(
                     peerNodeId = peerNodeId,
                     peerDisplayName = resolvedName,
-                    isPeerDirectlyConnected = isDirectAllowed,
+                    isPeerDirectlyConnected = connectedPeer != null,
                     meshPeerEntry = meshPeerEntry,
                     messages = messages,
                     onSendMessage = { text -> onSendMessage(peerNodeId, text) },

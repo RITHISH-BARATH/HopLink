@@ -38,13 +38,11 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.hoplink.data.local.DemoNeighborConfig
 import com.hoplink.domain.messaging.ConversationSummary
 import com.hoplink.domain.messaging.MeshPeerEntry
 import com.hoplink.domain.model.MessageStatus
 import com.hoplink.domain.model.NodeIdentity
 import com.hoplink.domain.model.PeerNode
-import com.hoplink.domain.routing.NeighborFilter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -56,32 +54,28 @@ fun HomeScreen(
     conversations: List<ConversationSummary>,
     connectedPeers: List<PeerNode>,
     meshPeers: List<MeshPeerEntry>,
-    demoConfig: DemoNeighborConfig,
-    neighborFilter: NeighborFilter,
+    permissionsGranted: Boolean,
+    onRequestPermissions: () -> Unit,
     onOpenChat: (String) -> Unit,
-    onOpenNearby: () -> Unit,
-    onAnnouncePresence: () -> Unit
+    onOpenNearby: () -> Unit
 ) {
     var showManualDialog by rememberSaveable { mutableStateOf(false) }
     var manualNodeId by rememberSaveable { mutableStateOf("") }
 
-    val allowedDirectPeers = connectedPeers.filter { peer ->
-        neighborFilter.canCommunicate(identity.nodeId, peer.nodeId)
-    }
-    val allowedDirectIds = allowedDirectPeers.map { it.nodeId }.toSet()
+    val directIds = connectedPeers.map { it.nodeId }.toSet()
     val multiHopPeers = meshPeers.filter { entry ->
-        entry.nodeId !in allowedDirectIds && entry.hopCount >= 1
+        entry.nodeId !in directIds && entry.hopCount >= 1
     }
     val meshHopByNodeId = meshPeers.associateBy { it.nodeId }
 
     if (showManualDialog) {
         AlertDialog(
             onDismissRequest = { showManualDialog = false },
-            title = { Text("Start Chat by Node ID") },
+            title = { Text("New Chat by Node ID") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Paste or enter the destination phone's persistent Node ID (visible in its Status or Settings tab):",
+                        text = "Enter the recipient's Node ID to start or queue an offline conversation:",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     OutlinedTextField(
@@ -121,7 +115,7 @@ fun HomeScreen(
                     Column {
                         Text("HopLink", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "${identity.displayName} • ${allowedDirectPeers.size} direct / ${multiHopPeers.size} multi-hop",
+                            text = "${identity.displayName} • ${connectedPeers.size} direct / ${multiHopPeers.size} multi-hop",
                             style = MaterialTheme.typography.labelMedium
                         )
                     }
@@ -141,7 +135,7 @@ fun HomeScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            if (demoConfig.enabled) {
+            if (!permissionsGranted) {
                 item {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -149,44 +143,40 @@ fun HomeScreen(
                             containerColor = MaterialTheme.colorScheme.secondaryContainer
                         )
                     ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
+                        Column(modifier = Modifier.padding(14.dp)) {
                             Text(
-                                text = "Demo Neighbor Filter Active" +
-                                    (demoConfig.roleHint?.let { " ($it)" } ?: ""),
+                                text = "Enable Offline Mesh Radios",
                                 style = MaterialTheme.typography.titleMedium
                             )
+                            Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Real radio links restricted to ${demoConfig.allowedIdentifiers.size} allowed neighbor(s) for multi-hop testing.",
-                                style = MaterialTheme.typography.labelMedium
+                                text = "Grant Nearby Bluetooth / Wi-Fi permissions so HopLink can automatically discover and connect to nearby phones.",
+                                style = MaterialTheme.typography.bodyMedium
                             )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Button(onClick = onRequestPermissions) {
+                                Text("Grant Permissions")
+                            }
                         }
                     }
                 }
             }
 
-            if (allowedDirectPeers.isNotEmpty()) {
+            if (connectedPeers.isNotEmpty()) {
                 item {
                     Card(modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(14.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Direct Peers (1 Link)",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                TextButton(onClick = onAnnouncePresence) {
-                                    Text("Announce")
-                                }
-                            }
+                            Text(
+                                text = "Connected Nearby (1 Link)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                allowedDirectPeers.forEach { peer ->
+                                connectedPeers.forEach { peer ->
                                     AssistChip(
                                         onClick = { onOpenChat(peer.nodeId) },
                                         label = {
@@ -205,7 +195,7 @@ fun HomeScreen(
                     Card(modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(14.dp)) {
                             Text(
-                                text = "Mesh Peers (Multi-Hop Reachable)",
+                                text = "Reachable via Mesh (Multi-Hop)",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -224,7 +214,7 @@ fun HomeScreen(
                                             style = MaterialTheme.typography.titleMedium
                                         )
                                         Text(
-                                            text = "#${entry.nodeId.take(8)} • ${entry.hopCount} relay hop(s) (${entry.linkCount} links) via #${entry.viaPeerNodeId.take(6)}",
+                                            text = "#${entry.nodeId.take(8)} • ${entry.hopCount} relay hop(s) (${entry.linkCount} links)",
                                             style = MaterialTheme.typography.labelMedium,
                                             fontFamily = FontFamily.Monospace
                                         )
@@ -239,7 +229,7 @@ fun HomeScreen(
                 }
             }
 
-            if (conversations.isEmpty() && allowedDirectPeers.isEmpty() && multiHopPeers.isEmpty()) {
+            if (conversations.isEmpty() && connectedPeers.isEmpty() && multiHopPeers.isEmpty()) {
                 item {
                     Column(
                         modifier = Modifier
@@ -253,13 +243,13 @@ fun HomeScreen(
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "Connect to nearby HopLink phones on the Nearby tab (or tap '+ Node ID' above to queue a message by Node ID).",
+                            text = "HopLink automatically connects to nearby phones running the app. Keep Bluetooth & Wi-Fi turned on.",
                             style = MaterialTheme.typography.bodyMedium,
                             textAlign = TextAlign.Center
                         )
                         Spacer(modifier = Modifier.height(16.dp))
-                        Button(onClick = onOpenNearby) {
-                            Text("Find Nearby Devices")
+                        OutlinedButton(onClick = onOpenNearby) {
+                            Text("View Nearby Mesh")
                         }
                     }
                 }
@@ -274,10 +264,10 @@ fun HomeScreen(
                     items = conversations,
                     key = { conv -> conv.peerNodeId }
                 ) { conv ->
-                    val isDirect = conv.peerNodeId in allowedDirectIds
+                    val isDirect = conv.peerNodeId in directIds
                     val meshEntry = meshHopByNodeId[conv.peerNodeId]
                     val routeBadge = when {
-                        isDirect -> "Direct (1 link)"
+                        isDirect -> "Connected"
                         meshEntry != null -> "Mesh (${meshEntry.hopCount} relay hops)"
                         else -> "Offline"
                     }

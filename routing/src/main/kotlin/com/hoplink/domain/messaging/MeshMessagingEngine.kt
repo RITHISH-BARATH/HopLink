@@ -39,7 +39,8 @@ class MeshMessagingEngine(
     private val clock: Clock = Clock.SYSTEM,
     enableBackgroundMaintenance: Boolean = true,
     private val autoAnnounceOnPeerConnect: Boolean = true,
-    private val maintenanceIntervalMs: Long = 15_000L
+    private val maintenanceIntervalMs: Long = 15_000L,
+    private val presenceAnnounceIntervalMs: Long = 30_000L
 ) {
 
     private val stateLock = Any()
@@ -110,12 +111,20 @@ class MeshMessagingEngine(
             }
         }
 
-        // 3. Periodic retry & expiry maintenance loop
+        // 3. Periodic retry & expiry maintenance loop + 30s multi-hop presence re-announce
         if (enableBackgroundMaintenance) {
             scope.launch {
                 while (isActive) {
                     delay(maintenanceIntervalMs)
                     runMaintenanceTick()
+                }
+            }
+            scope.launch {
+                while (isActive) {
+                    delay(presenceAnnounceIntervalMs)
+                    if (transport.connectedNodeIds().isNotEmpty()) {
+                        announcePresence()
+                    }
                 }
             }
         }
