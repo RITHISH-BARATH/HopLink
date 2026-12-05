@@ -38,6 +38,8 @@ class MessageRouter(
     private var ackReturnedCount = 0
     private var blockedByFilterCount = 0
 
+    private val uploadedServicePacketIds = LinkedHashSet<String>()
+
     @Synchronized
     fun metrics(): RoutingMetrics = RoutingMetrics(
         relayedCount = relayedCount,
@@ -59,7 +61,7 @@ class MessageRouter(
         ttl: Int = defaultTtl,
         expiryWindowMs: Long = defaultExpiryWindowMs,
         maxRetries: Int = defaultMaxRetries,
-        retryIntervalMs: Long = defaultRetryIntervalMs
+        retryIntervalMs: Long? = null
     ): OutboundSendResult {
         val now = clock.nowMs()
         val packet = MeshPacket(
@@ -88,9 +90,10 @@ class MessageRouter(
             status = MessageStatus.SENDING,
             attemptCount = 0,
             maxRetries = maxRetries,
-            retryIntervalMs = retryIntervalMs,
+            retryIntervalMs = retryIntervalMs ?: defaultRetryIntervalMs,
             lastAttemptAtMs = null,
-            sentToPeerNodeIds = emptySet()
+            sentToPeerNodeIds = emptySet(),
+            useSteppedBackoff = (retryIntervalMs == null)
         )
         outboundMessageStore.saveNew(initialRecord)
 
@@ -113,7 +116,7 @@ class MessageRouter(
         ttl: Int = defaultTtl,
         expiryWindowMs: Long = defaultExpiryWindowMs,
         maxRetries: Int = defaultMaxRetries,
-        retryIntervalMs: Long = defaultRetryIntervalMs
+        retryIntervalMs: Long? = null
     ): ServicePacketCreationResult {
         val now = clock.nowMs()
         val cleanName = sanitizeDisplayName(senderDisplayName)
@@ -144,9 +147,10 @@ class MessageRouter(
                 status = MessageStatus.SENDING,
                 attemptCount = 0,
                 maxRetries = maxRetries,
-                retryIntervalMs = retryIntervalMs,
+                retryIntervalMs = retryIntervalMs ?: defaultRetryIntervalMs,
                 lastAttemptAtMs = null,
-                sentToPeerNodeIds = emptySet()
+                sentToPeerNodeIds = emptySet(),
+                useSteppedBackoff = (retryIntervalMs == null)
             )
         )
         return ServicePacketCreationResult.Created(packet)
@@ -335,6 +339,27 @@ class MessageRouter(
         }
 
         if (seenPacketStore.hasSeen(packet.packetId, now)) {
+            // Destination re-ACK: if a duplicate TEXT arrives for THIS node, do NOT deliver a
+            // duplicate chat message, but emit a fresh return ACK so lost ACKs recover cleanly.
+            if (packet.type == PacketType.TEXT && packet.recipientNodeId == localNodeId) {
+                val reAck = handleLocalTextDelivery(fromPeerNodeId, packet, connectedPeerNodeIds, now)
+                return RouteDecision.DuplicateTextReAcked(
+                    packet = packet,
+                    generatedAck = reAck.generatedAck,
+                    ackCommands = reAck.ackCommands
+                )
+            }
+            // Gateway re-ACK: if this online gateway already uploaded this SOS packet, do NOT
+            // re-upload it, but emit a fresh return ACK back to packet.senderNodeId.
+            if (packet.type == PacketType.SOS && packet.packetId in uploadedServicePacketIds) {
+                val reAck = handleLocalTextDelivery(fromPeerNodeId, packet, connectedPeerNodeIds, now)
+                return RouteDecision.DuplicateServiceReAcked(
+                    packet = packet,
+                    generatedAck = reAck.generatedAck,
+                    ackCommands = reAck.ackCommands
+                )
+            }
+
             droppedDuplicatesCount++
             return RouteDecision.Dropped(packet.packetId, DropReason.DUPLICATE)
         }
@@ -362,7 +387,7 @@ class MessageRouter(
             return when (packet.type) {
                 PacketType.TEXT -> {
                     seenPacketStore.markSeen(packet.packetId, packet.expiresAtMs)
-                    handleLocalTextDelivery(packet, connectedPeerNodeIds, now)
+                    handleLocalTextDelivery(fromPeerNodeId, packet, connectedPeerNodeIds, now)
                 }
 
                 PacketType.ACK -> handleLocalAckDelivery(packet, now)
@@ -403,8 +428,17 @@ class MessageRouter(
         connectedPeerNodeIds: Set<String>
     ): RouteDecision.DeliveredText {
         val now = clock.nowMs()
+        if (uploadedServicePacketIds.size >= HopLinkConstants.MAX_FORWARD_QUEUE_SIZE) {
+            uploadedServicePacketIds.firstOrNull()?.let { uploadedServicePacketIds.remove(it) }
+        }
+        uploadedServicePacketIds.add(servicePacket.packetId)
         forwardingQueueStore.remove(servicePacket.packetId)
-        return handleLocalTextDelivery(servicePacket, connectedPeerNodeIds, now)
+        return handleLocalTextDelivery(
+            fromPeerNodeId = servicePacket.lastHopNodeId,
+            incomingText = servicePacket,
+            connectedPeerNodeIds = connectedPeerNodeIds,
+            nowMs = now
+        )
     }
 
     /**
@@ -570,6 +604,7 @@ class MessageRouter(
     }
 
     private fun handleLocalTextDelivery(
+        fromPeerNodeId: String?,
         incomingText: MeshPacket,
         connectedPeerNodeIds: Set<String>,
         nowMs: Long
@@ -590,13 +625,25 @@ class MessageRouter(
         ackGeneratedCount++
         seenPacketStore.markSeen(ackPacket.packetId, ackPacket.expiresAtMs)
 
-        val ackTargets = MessageForwarder.selectTargetPeers(
+        val baseTargets = MessageForwarder.selectTargetPeers(
             localNodeId = localNodeId,
             packet = ackPacket,
             connectedPeerNodeIds = connectedPeerNodeIds,
             excludedNodeIds = setOf(localNodeId),
             neighborFilter = neighborFilter
         )
+        // Always include the proven live incoming neighbor so ACKs still return over
+        // healthy multi-hop paths even if the sender still appears as a zombie direct peer.
+        val ackTargets = if (
+            !fromPeerNodeId.isNullOrBlank() &&
+            fromPeerNodeId != localNodeId &&
+            fromPeerNodeId in connectedPeerNodeIds &&
+            neighborFilter.canCommunicate(localNodeId, fromPeerNodeId)
+        ) {
+            baseTargets + fromPeerNodeId
+        } else {
+            baseTargets
+        }
 
         if (ackTargets.isEmpty() || ackPacket.recipientNodeId !in ackTargets) {
             forwardingQueueStore.upsert(
@@ -750,7 +797,8 @@ class MessageRouter(
             if (record.isTerminal) continue
 
             val lastAttempt = record.lastAttemptAtMs
-            val intervalElapsed = lastAttempt == null || (now - lastAttempt) >= record.retryIntervalMs
+            val requiredDelayMs = record.nextRetryDelayMs()
+            val intervalElapsed = lastAttempt == null || (now - lastAttempt) >= requiredDelayMs
             if (!intervalElapsed) continue
 
             if (record.attemptCount >= record.maxRetries) {
@@ -762,12 +810,16 @@ class MessageRouter(
                 continue
             }
 
+            // Direct-Link Failover: on any retry (attemptCount >= 1), flood to ALL connected
+            // neighbors so alternate relays route around unstable medium-range direct links.
+            val isFailoverRetry = record.attemptCount >= 1
             val targets = MessageForwarder.selectTargetPeers(
                 localNodeId = localNodeId,
                 packet = record.packet,
                 connectedPeerNodeIds = connectedPeerNodeIds,
                 excludedNodeIds = setOf(localNodeId),
-                neighborFilter = neighborFilter
+                neighborFilter = neighborFilter,
+                floodAllEligible = isFailoverRetry
             )
             if (targets.isNotEmpty()) {
                 outboundMessageStore.markTransmitted(record.packet.packetId, targets, now)

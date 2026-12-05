@@ -201,13 +201,13 @@ class PersistenceHydrationAndMaintenanceTest {
                 hydratedRepo.conversations.value.single().peerDisplayName
             )
 
-            // Duplicate packet seen before restart is STILL dropped after restart
-            val dupPacket = MeshPacket(
+            // 1) Duplicate relay packet seen before restart is STILL dropped after restart
+            val dupRelayPacket = MeshPacket(
                 packetId = "pkt-already-seen-before-restart",
                 type = PacketType.TEXT,
                 senderNodeId = "node-A",
-                recipientNodeId = "node-B",
-                payload = "Replayed after restart",
+                recipientNodeId = "node-D",
+                payload = "Replayed relay after restart",
                 createdAtMs = clock.nowMs() - 2_000L,
                 expiresAtMs = clock.nowMs() + 60_000L,
                 ttl = 5,
@@ -215,8 +215,15 @@ class PersistenceHydrationAndMaintenanceTest {
                 lastHopNodeId = "node-A"
             )
             assertEquals(
-                RouteDecision.Dropped(dupPacket.packetId, DropReason.DUPLICATE),
-                router.onPacketReceived("node-A", dupPacket, setOf("node-A"))
+                RouteDecision.Dropped(dupRelayPacket.packetId, DropReason.DUPLICATE),
+                router.onPacketReceived("node-A", dupRelayPacket, setOf("node-A"))
+            )
+
+            // 2) Duplicate destination TEXT seen before restart re-emits ACK without storing duplicate
+            val dupDestPacket = dupRelayPacket.copy(recipientNodeId = "node-B")
+            assertTrue(
+                router.onPacketReceived("node-A", dupDestPacket, setOf("node-A"))
+                    is RouteDecision.DuplicateTextReAcked
             )
 
             // Node C connects after restart -> persisted relay packet flushes automatically!

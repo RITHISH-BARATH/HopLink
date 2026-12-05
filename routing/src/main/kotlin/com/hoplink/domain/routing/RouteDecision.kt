@@ -68,6 +68,27 @@ sealed interface RouteDecision {
     ) : RouteDecision
 
     /**
+     * Incoming duplicate `TEXT` packet addressed to this node (`packetId` already seen).
+     * Local message storage is skipped, while a fresh [generatedAck] is emitted so
+     * lost return `ACK`s recover cleanly.
+     */
+    data class DuplicateTextReAcked(
+        val packet: MeshPacket,
+        val generatedAck: MeshPacket,
+        val ackCommands: List<TransmitCommand>
+    ) : RouteDecision
+
+    /**
+     * Incoming duplicate `SOS` packet on an online gateway that already uploaded it (`HTTP 2xx`).
+     * Re-uploading is skipped, while a fresh [generatedAck] is returned to the sender.
+     */
+    data class DuplicateServiceReAcked(
+        val packet: MeshPacket,
+        val generatedAck: MeshPacket,
+        val ackCommands: List<TransmitCommand>
+    ) : RouteDecision
+
+    /**
      * Incoming `ACK` packet was addressed to this node and matched an outbound message
      * originally sent to the ACK's sender, transitioning it to [MessageStatus.DELIVERED].
      */

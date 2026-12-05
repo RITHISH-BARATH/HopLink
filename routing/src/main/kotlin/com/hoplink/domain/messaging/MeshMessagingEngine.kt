@@ -39,7 +39,7 @@ class MeshMessagingEngine(
     private val clock: Clock = Clock.SYSTEM,
     enableBackgroundMaintenance: Boolean = true,
     private val autoAnnounceOnPeerConnect: Boolean = true,
-    private val maintenanceIntervalMs: Long = 15_000L,
+    private val maintenanceIntervalMs: Long = 1_000L,
     private val presenceAnnounceIntervalMs: Long = 30_000L
 ) {
 
@@ -459,6 +459,32 @@ class MeshMessagingEngine(
                     summary = "Delivered TEXT pkt=${pkt.packetId.take(8)} from #${pkt.senderNodeId.take(8)} (hop=${pkt.hopCount}, ttl=${pkt.ttl}); emitting ACK ${decision.generatedAck.packetId.take(8)}"
                 )
 
+                dispatchCommands(decision.ackCommands)
+            }
+
+            is RouteDecision.DuplicateTextReAcked -> {
+                val pkt = decision.packet
+                recordDiagnostic(
+                    packetId = pkt.packetId,
+                    packetType = PacketType.TEXT,
+                    ttl = pkt.ttl,
+                    hopCount = pkt.hopCount,
+                    peerNodeId = pkt.senderNodeId,
+                    summary = "Duplicate TEXT pkt=${pkt.packetId.take(8)} at destination — re-emitting ACK ${decision.generatedAck.packetId.take(8)}"
+                )
+                dispatchCommands(decision.ackCommands)
+            }
+
+            is RouteDecision.DuplicateServiceReAcked -> {
+                val pkt = decision.packet
+                recordDiagnostic(
+                    packetId = pkt.packetId,
+                    packetType = PacketType.SOS,
+                    ttl = pkt.ttl,
+                    hopCount = pkt.hopCount,
+                    peerNodeId = pkt.senderNodeId,
+                    summary = "Already-uploaded SOS pkt=${pkt.packetId.take(8)} — re-emitting gateway ACK ${decision.generatedAck.packetId.take(8)}"
+                )
                 dispatchCommands(decision.ackCommands)
             }
 

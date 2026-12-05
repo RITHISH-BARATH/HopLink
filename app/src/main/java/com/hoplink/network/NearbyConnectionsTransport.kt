@@ -47,6 +47,8 @@ class NearbyConnectionsTransport(
         fun onConnectionResult(endpointId: String, statusCode: Int, statusMessage: String)
         fun onDisconnected(endpointId: String)
         fun onBytesReceived(endpointId: String, bytes: ByteArray)
+        fun onPayloadTransferSuccess(endpointId: String)
+        fun onPayloadTransferFailure(endpointId: String)
     }
 
     private val client: ConnectionsClient =
@@ -65,7 +67,13 @@ class NearbyConnectionsTransport(
             endpointId: String,
             update: PayloadTransferUpdate
         ) {
-            // Byte payloads arrive atomically in onPayloadReceived.
+            when (update.status) {
+                PayloadTransferUpdate.Status.SUCCESS ->
+                    listener.onPayloadTransferSuccess(endpointId)
+                PayloadTransferUpdate.Status.FAILURE ->
+                    listener.onPayloadTransferFailure(endpointId)
+                else -> Unit
+            }
         }
     }
 

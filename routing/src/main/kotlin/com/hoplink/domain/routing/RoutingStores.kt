@@ -55,12 +55,24 @@ data class OutboundMessageRecord(
     val sentToPeerNodeIds: Set<String>,
     val deliveredAtMs: Long? = null,
     val ackPacketId: String? = null,
-    val ackHopCount: Int? = null
+    val ackHopCount: Int? = null,
+    val useSteppedBackoff: Boolean = false
 ) {
     val isTerminal: Boolean
         get() = status == MessageStatus.DELIVERED ||
             status == MessageStatus.FAILED ||
             status == MessageStatus.EXPIRED
+
+    /**
+     * Computes required delay after [lastAttemptAtMs] before the next retry or terminal failure check.
+     * When [useSteppedBackoff] is `true`, uses `+3s`, `+6s`, `+10s`.
+     */
+    fun nextRetryDelayMs(): Long {
+        if (!useSteppedBackoff) return retryIntervalMs
+        val schedule = HopLinkConstants.RETRY_BACKOFF_SCHEDULE_MS
+        val index = (attemptCount - 1).coerceIn(0, schedule.lastIndex)
+        return schedule[index]
+    }
 }
 
 /**

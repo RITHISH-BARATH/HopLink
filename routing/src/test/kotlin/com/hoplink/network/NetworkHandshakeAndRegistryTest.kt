@@ -92,6 +92,11 @@ class NetworkHandshakeAndRegistryTest {
 
     @Test
     fun transportFrameCodec_multiplexesHelloAndMeshPacketBytesCleanly() {
+        // 0. 1-byte PING keep-alive frame round-trip
+        val pingFrame = TransportFrameCodec.encodePing()
+        assertEquals(1, pingFrame.size)
+        assertEquals(DecodedTransportFrame.Ping, TransportFrameCodec.decode(pingFrame))
+
         // 1. HELLO control frame round-trip
         val hello = HelloHandshake(
             nodeId = "node-B-uuid",

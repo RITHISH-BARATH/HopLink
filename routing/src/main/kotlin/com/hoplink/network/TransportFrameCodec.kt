@@ -28,22 +28,25 @@ data class HelloHandshake(
 sealed interface DecodedTransportFrame {
     data class Hello(val handshake: HelloHandshake) : DecodedTransportFrame
     data class AppData(val payload: ByteArray) : DecodedTransportFrame
+    data object Ping : DecodedTransportFrame
     data class Invalid(val reason: String) : DecodedTransportFrame
 }
 
 /**
- * Multiplexes control handshakes ([FRAME_HELLO] = `0x01`) and application routing
- * payloads ([FRAME_APP_DATA] = `0x02`) over Nearby Connections `Payload.BYTES`.
+ * Multiplexes control handshakes ([FRAME_HELLO] = `0x01`), application routing
+ * payloads ([FRAME_APP_DATA] = `0x02`), and lightweight link heartbeats
+ * ([FRAME_PING] = `0x03`) over Nearby Connections `Payload.BYTES`.
  *
- * Keeping a 1-byte frame tag at the transport boundary means Phase 4 can pass
- * `PacketSerializer.encode(meshPacket)` directly into `ConnectionManager.sendBytes(...)`
- * with zero JSON double-encoding and zero risk of handshake/packet collisions.
+ * [FRAME_PING] is handled strictly at the transport/connection layer so keep-alives
+ * never enter `MessageRouter` or pollute packet counters and activity logs.
  */
 object TransportFrameCodec {
     const val FRAME_HELLO: Byte = 0x01
     const val FRAME_APP_DATA: Byte = 0x02
+    const val FRAME_PING: Byte = 0x03
 
     private const val MAX_HELLO_BYTES: Int = 512
+    private const val MAX_PING_BYTES: Int = 16
     private const val MAX_DISPLAY_NAME_CHARS: Int = 32
 
     private val helloJson = Json {
@@ -51,6 +54,8 @@ object TransportFrameCodec {
         ignoreUnknownKeys = true
         isLenient = false
     }
+
+    fun encodePing(): ByteArray = byteArrayOf(FRAME_PING)
 
     fun encodeHello(handshake: HelloHandshake): ByteArray {
         require(isValidNodeId(handshake.nodeId)) { "Invalid nodeId in HelloHandshake" }
@@ -79,6 +84,18 @@ object TransportFrameCodec {
     }
 
     fun decode(rawFrame: ByteArray): DecodedTransportFrame {
+        if (rawFrame.isEmpty()) {
+            return DecodedTransportFrame.Invalid("Empty transport frame")
+        }
+
+        if (rawFrame[0] == FRAME_PING) {
+            return if (rawFrame.size <= MAX_PING_BYTES) {
+                DecodedTransportFrame.Ping
+            } else {
+                DecodedTransportFrame.Invalid("Oversized PING frame")
+            }
+        }
+
         if (rawFrame.size < 2) {
             return DecodedTransportFrame.Invalid("Transport frame too short")
         }

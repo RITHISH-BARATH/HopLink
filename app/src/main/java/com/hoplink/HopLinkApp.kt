@@ -114,7 +114,7 @@ class HopLinkApp : Application() {
             localDisplayNameProvider = { identityRepository.identity.value.displayName },
             enableBackgroundMaintenance = true,
             autoAnnounceOnPeerConnect = true,
-            maintenanceIntervalMs = 15_000L,
+            maintenanceIntervalMs = 1_000L,
             presenceAnnounceIntervalMs = 30_000L
         )
 

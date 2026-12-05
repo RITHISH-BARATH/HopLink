@@ -108,11 +108,13 @@ class RoomOutboundMessageStore(
 
     override fun markExpiredSweep(nowMs: Long): List<OutboundMessageRecord> {
         val expiredNow = cache.markExpiredSweep(nowMs)
-        for (record in expiredNow) {
-            persistRecord(record)
-        }
-        dbWriteScope.launch {
-            dao.deleteOldTerminal(nowMs)
+        if (expiredNow.isNotEmpty()) {
+            for (record in expiredNow) {
+                persistRecord(record)
+            }
+            dbWriteScope.launch {
+                dao.deleteOldTerminal(nowMs)
+            }
         }
         return expiredNow
     }
@@ -123,15 +125,16 @@ class RoomOutboundMessageStore(
         }.getOrNull() ?: return
 
         val baseTime = record.lastAttemptAtMs ?: record.packet.createdAtMs
+        val nextDelay = record.nextRetryDelayMs()
         val entity = PendingOutboundEntity(
             packetId = record.packet.packetId,
             serializedPacketJson = json,
             status = record.status.name,
             attemptCount = record.attemptCount,
             maxRetries = record.maxRetries,
-            retryIntervalMs = record.retryIntervalMs,
+            retryIntervalMs = nextDelay,
             lastAttemptAtMs = record.lastAttemptAtMs,
-            nextRetryAtMs = baseTime + record.retryIntervalMs,
+            nextRetryAtMs = baseTime + nextDelay,
             expiresAtMs = record.packet.expiresAtMs,
             sentToPeerNodeIdsCsv = encodeCsvSet(record.sentToPeerNodeIds),
             deliveredAtMs = record.deliveredAtMs,

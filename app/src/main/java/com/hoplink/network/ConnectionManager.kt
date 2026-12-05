@@ -19,18 +19,14 @@ import kotlinx.coroutines.launch
 import kotlin.random.Random
 
 /**
- * Fully automatic Google Nearby Connections (`Strategy.P2P_CLUSTER`) mesh manager.
+ * Fully automatic Google Nearby Connections (`Strategy.P2P_CLUSTER`) mesh manager
+ * with active zombie-link detection and eviction:
  *
- * Automatic mesh behavior:
- * 1. Automatically starts simultaneous advertising and discovery once onboarding is
- *    completed and runtime permissions are granted.
- * 2. On `onEndpointFound`, automatically initiates connections using a deterministic
- *    `nodeId` tie-breaker (`localShortTag < remoteShortTag` initiates immediately;
- *    `localShortTag > remoteShortTag` waits passively with an asymmetric-discovery
- *    fallback; unparseable tags use random jitter) to prevent connection collisions.
- * 3. On `onConnectionInitiated`, immediately auto-accepts HopLink peer connections.
- * 4. Marks a peer connected ONLY after `STATUS_OK` AND a verified `HELLO` handshake
- *    bind its persistent `nodeId` in [EndpointRegistry].
+ * - Sends a 1-byte `PING` keep-alive every 5 seconds to all connected endpoints.
+ * - Updates `lastSeenMs` per endpoint on every incoming `PING`, `HELLO`, or `APP_DATA`.
+ * - Evicts any connected endpoint silent for > 15 seconds via `disconnectFromEndpoint`.
+ * - Evicts any endpoint immediately on 2 consecutive `PayloadTransferUpdate.Status.FAILURE`
+ *   events (resetting the failure count on `SUCCESS` or any incoming payload).
  */
 class ConnectionManager(
     context: Context,
@@ -57,6 +53,9 @@ class ConnectionManager(
     private val scheduledConnectJobs = HashMap<String, Job>()
     private val preHelloAppFrameBuffer = LinkedHashMap<String, ArrayDeque<ByteArray>>()
 
+    private val endpointLastSeenMs = HashMap<String, Long>()
+    private val consecutiveTransferFailures = HashMap<String, Int>()
+
     private val _uiState = MutableStateFlow(ConnectionUiState())
     val uiState: StateFlow<ConnectionUiState> = _uiState.asStateFlow()
 
@@ -70,208 +69,218 @@ class ConnectionManager(
 
     private val transportListener: NearbyConnectionsTransport.Listener =
         object : NearbyConnectionsTransport.Listener {
-        override fun onAdvertisingStarted() {
-            synchronized(lock) {
-                startingAdvertising = false
-                isAdvertising = true
-                lastError = null
-                refreshStatusMessageLocked()
-                publishStateLocked()
-            }
-        }
-
-        override fun onAdvertisingFailed(statusCode: Int, message: String) {
-            synchronized(lock) {
-                startingAdvertising = false
-                isAdvertising = false
-                lastError = "Advertising error: $message"
-                refreshStatusMessageLocked()
-                publishStateLocked()
-            }
-        }
-
-        override fun onDiscoveryStarted() {
-            synchronized(lock) {
-                startingDiscovery = false
-                isDiscovering = true
-                lastError = null
-                refreshStatusMessageLocked()
-                publishStateLocked()
-            }
-        }
-
-        override fun onDiscoveryFailed(statusCode: Int, message: String) {
-            synchronized(lock) {
-                startingDiscovery = false
-                isDiscovering = false
-                lastError = "Discovery error: $message"
-                refreshStatusMessageLocked()
-                publishStateLocked()
-            }
-        }
-
-        override fun onEndpointFound(endpointId: String, endpointName: String, serviceId: String) {
-            if (serviceId != HopLinkConstants.SERVICE_ID) return
-            val parsed = AdvertisedEndpointCodec.decode(endpointName)
-            val localNodeId = identityRepository.identity.value.nodeId
-            val localShortTag = localNodeId.take(8).lowercase()
-            val remoteShortTag = parsed.shortNodeTag?.lowercase()
-
-            if (remoteShortTag != null && remoteShortTag == localShortTag) {
-                return
+            override fun onAdvertisingStarted() {
+                synchronized(lock) {
+                    startingAdvertising = false
+                    isAdvertising = true
+                    lastError = null
+                    refreshStatusMessageLocked()
+                    publishStateLocked()
+                }
             }
 
-            synchronized(lock) {
-                // Skip if this endpoint or persistent nodeId is already connected or connecting.
-                if (endpointRegistry.getNodeId(endpointId) != null) return
-                if (connectingEndpoints.contains(endpointId)) return
-                if (awaitingHelloEndpoints.contains(endpointId)) return
-                if (remoteShortTag != null && isShortTagAlreadyConnectedLocked(remoteShortTag)) {
+            override fun onAdvertisingFailed(statusCode: Int, message: String) {
+                synchronized(lock) {
+                    startingAdvertising = false
+                    isAdvertising = false
+                    lastError = "Advertising error: $message"
+                    refreshStatusMessageLocked()
+                    publishStateLocked()
+                }
+            }
+
+            override fun onDiscoveryStarted() {
+                synchronized(lock) {
+                    startingDiscovery = false
+                    isDiscovering = true
+                    lastError = null
+                    refreshStatusMessageLocked()
+                    publishStateLocked()
+                }
+            }
+
+            override fun onDiscoveryFailed(statusCode: Int, message: String) {
+                synchronized(lock) {
+                    startingDiscovery = false
+                    isDiscovering = false
+                    lastError = "Discovery error: $message"
+                    refreshStatusMessageLocked()
+                    publishStateLocked()
+                }
+            }
+
+            override fun onEndpointFound(endpointId: String, endpointName: String, serviceId: String) {
+                if (serviceId != HopLinkConstants.SERVICE_ID) return
+                val parsed = AdvertisedEndpointCodec.decode(endpointName)
+                val localNodeId = identityRepository.identity.value.nodeId
+                val localShortTag = localNodeId.take(8).lowercase()
+                val remoteShortTag = parsed.shortNodeTag?.lowercase()
+
+                if (remoteShortTag != null && remoteShortTag == localShortTag) {
                     return
                 }
 
-                val tieDecision = AdvertisedEndpointCodec.shouldInitiateAutoConnect(
-                    localNodeId = localNodeId,
-                    remoteShortNodeTag = remoteShortTag
-                )
-                val phaseLabel = when (tieDecision) {
-                    true -> "Auto-connecting..."
-                    false -> "Awaiting peer link..."
-                    null -> "Auto-connecting..."
-                }
+                synchronized(lock) {
+                    if (endpointRegistry.getNodeId(endpointId) != null) return
+                    if (connectingEndpoints.contains(endpointId)) return
+                    if (awaitingHelloEndpoints.contains(endpointId)) return
+                    if (remoteShortTag != null && isShortTagAlreadyConnectedLocked(remoteShortTag)) {
+                        return
+                    }
 
-                discoveredByEndpoint[endpointId] = DiscoveredPeerUi(
-                    endpointId = endpointId,
-                    advertisedName = endpointName,
-                    displayName = parsed.displayName,
-                    shortNodeTag = parsed.shortNodeTag,
-                    connectionPhase = phaseLabel,
-                    discoveredAtMs = System.currentTimeMillis()
-                )
-                publishStateLocked()
-
-                scheduleTieBrokenAutoConnectLocked(endpointId, remoteShortTag, tieDecision)
-            }
-        }
-
-        override fun onEndpointLost(endpointId: String) {
-            synchronized(lock) {
-                cancelScheduledConnectLocked(endpointId)
-                inFlightRequests.remove(endpointId)
-                discoveredByEndpoint.remove(endpointId)
-                publishStateLocked()
-            }
-        }
-
-        override fun onConnectionInitiated(
-            endpointId: String,
-            endpointName: String,
-            authenticationDigits: String,
-            isIncomingConnection: Boolean
-        ) {
-            val parsed = AdvertisedEndpointCodec.decode(endpointName)
-            synchronized(lock) {
-                cancelScheduledConnectLocked(endpointId)
-                inFlightRequests.remove(endpointId)
-                connectingEndpoints.add(endpointId)
-
-                discoveredByEndpoint[endpointId]?.let { existing ->
-                    discoveredByEndpoint[endpointId] = existing.copy(
-                        connectionPhase = "Accepting link..."
+                    val tieDecision = AdvertisedEndpointCodec.shouldInitiateAutoConnect(
+                        localNodeId = localNodeId,
+                        remoteShortNodeTag = remoteShortTag
                     )
+                    val phaseLabel = when (tieDecision) {
+                        true -> "Auto-connecting..."
+                        false -> "Awaiting peer link..."
+                        null -> "Auto-connecting..."
+                    }
+
+                    discoveredByEndpoint[endpointId] = DiscoveredPeerUi(
+                        endpointId = endpointId,
+                        advertisedName = endpointName,
+                        displayName = parsed.displayName,
+                        shortNodeTag = parsed.shortNodeTag,
+                        connectionPhase = phaseLabel,
+                        discoveredAtMs = System.currentTimeMillis()
+                    )
+                    publishStateLocked()
+
+                    scheduleTieBrokenAutoConnectLocked(endpointId, remoteShortTag, tieDecision)
                 }
-                lastError = null
-                statusMessage = "Establishing mesh link with ${parsed.displayName}..."
-                publishStateLocked()
             }
 
-            // Immediately auto-accept incoming & outgoing HopLink connections
-            transport.acceptConnection(
-                endpointId = endpointId,
-                onFailure = { _, msg ->
-                    synchronized(lock) {
-                        connectingEndpoints.remove(endpointId)
-                        lastError = "Auto-accept failed: $msg"
-                        refreshStatusMessageLocked()
-                        publishStateLocked()
-                        scheduleRetryIfStillDiscoveredLocked(endpointId)
-                    }
+            override fun onEndpointLost(endpointId: String) {
+                synchronized(lock) {
+                    cancelScheduledConnectLocked(endpointId)
+                    inFlightRequests.remove(endpointId)
+                    discoveredByEndpoint.remove(endpointId)
+                    publishStateLocked()
                 }
-            )
-        }
+            }
 
-        override fun onConnectionResult(endpointId: String, statusCode: Int, statusMessage: String) {
-            var shouldSendHello = false
-            synchronized(lock) {
-                cancelScheduledConnectLocked(endpointId)
-                inFlightRequests.remove(endpointId)
-                connectingEndpoints.remove(endpointId)
+            override fun onConnectionInitiated(
+                endpointId: String,
+                endpointName: String,
+                authenticationDigits: String,
+                isIncomingConnection: Boolean
+            ) {
+                val parsed = AdvertisedEndpointCodec.decode(endpointName)
+                synchronized(lock) {
+                    cancelScheduledConnectLocked(endpointId)
+                    inFlightRequests.remove(endpointId)
+                    connectingEndpoints.add(endpointId)
 
-                when (statusCode) {
-                    ConnectionsStatusCodes.STATUS_OK -> {
-                        discoveredByEndpoint.remove(endpointId)
-                        lastError = null
-                        if (endpointRegistry.getNodeId(endpointId) == null) {
-                            awaitingHelloEndpoints.add(endpointId)
-                            this@ConnectionManager.statusMessage =
-                                "Verifying peer node identity..."
-                        } else {
+                    discoveredByEndpoint[endpointId]?.let { existing ->
+                        discoveredByEndpoint[endpointId] = existing.copy(
+                            connectionPhase = "Accepting link..."
+                        )
+                    }
+                    lastError = null
+                    statusMessage = "Establishing mesh link with ${parsed.displayName}..."
+                    publishStateLocked()
+                }
+
+                transport.acceptConnection(
+                    endpointId = endpointId,
+                    onFailure = { _, msg ->
+                        synchronized(lock) {
+                            connectingEndpoints.remove(endpointId)
+                            lastError = "Auto-accept failed: $msg"
                             refreshStatusMessageLocked()
+                            publishStateLocked()
+                            scheduleRetryIfStillDiscoveredLocked(endpointId)
                         }
-                        shouldSendHello = true
                     }
+                )
+            }
 
-                    else -> {
-                        discoveredByEndpoint[endpointId]?.let { existing ->
-                            discoveredByEndpoint[endpointId] = existing.copy(
-                                connectionPhase = "Retrying..."
-                            )
+            override fun onConnectionResult(
+                endpointId: String,
+                statusCode: Int,
+                statusMessage: String
+            ) {
+                var shouldSendHello = false
+                synchronized(lock) {
+                    cancelScheduledConnectLocked(endpointId)
+                    inFlightRequests.remove(endpointId)
+                    connectingEndpoints.remove(endpointId)
+
+                    when (statusCode) {
+                        ConnectionsStatusCodes.STATUS_OK -> {
+                            discoveredByEndpoint.remove(endpointId)
+                            endpointLastSeenMs[endpointId] = System.currentTimeMillis()
+                            consecutiveTransferFailures[endpointId] = 0
+                            lastError = null
+                            if (endpointRegistry.getNodeId(endpointId) == null) {
+                                awaitingHelloEndpoints.add(endpointId)
+                                this@ConnectionManager.statusMessage =
+                                    "Verifying peer node identity..."
+                            } else {
+                                refreshStatusMessageLocked()
+                            }
+                            shouldSendHello = true
                         }
-                        refreshStatusMessageLocked()
-                        scheduleRetryIfStillDiscoveredLocked(endpointId)
+
+                        else -> {
+                            endpointLastSeenMs.remove(endpointId)
+                            consecutiveTransferFailures.remove(endpointId)
+                            discoveredByEndpoint[endpointId]?.let { existing ->
+                                discoveredByEndpoint[endpointId] = existing.copy(
+                                    connectionPhase = "Retrying..."
+                                )
+                            }
+                            refreshStatusMessageLocked()
+                            scheduleRetryIfStillDiscoveredLocked(endpointId)
+                        }
+                    }
+                    publishStateLocked()
+                }
+
+                if (shouldSendHello) {
+                    sendLocalHelloHandshake(endpointId)
+                }
+            }
+
+            override fun onDisconnected(endpointId: String) {
+                synchronized(lock) {
+                    cleanupDisconnectedEndpointLocked(endpointId, reasonSuffix = "moved out of range")
+                    publishStateLocked()
+                }
+                ensureAutoMeshRunning()
+            }
+
+            override fun onBytesReceived(endpointId: String, bytes: ByteArray) {
+                val decoded = TransportFrameCodec.decode(bytes)
+                if (decoded !is DecodedTransportFrame.Invalid) {
+                    synchronized(lock) {
+                        endpointLastSeenMs[endpointId] = System.currentTimeMillis()
+                        consecutiveTransferFailures[endpointId] = 0
                     }
                 }
-                publishStateLocked()
-            }
 
-            if (shouldSendHello) {
-                sendLocalHelloHandshake(endpointId)
-            }
-        }
-
-        override fun onDisconnected(endpointId: String) {
-            synchronized(lock) {
-                cancelScheduledConnectLocked(endpointId)
-                inFlightRequests.remove(endpointId)
-                connectingEndpoints.remove(endpointId)
-                awaitingHelloEndpoints.remove(endpointId)
-                preHelloAppFrameBuffer.remove(endpointId)
-
-                val disconnectedNodeId = endpointRegistry.unbindByEndpoint(endpointId)
-                val peerName = disconnectedNodeId?.let { endpointRegistry.getPeer(it)?.displayName }
-                statusMessage = if (peerName != null) {
-                    "$peerName moved out of range — auto-scanning"
-                } else {
-                    "Peer disconnected — auto-scanning"
-                }
-                refreshStatusMessageLocked()
-                publishStateLocked()
-            }
-
-            // Ensure advertising & discovery continue running for automatic reconnection
-            ensureAutoMeshRunning()
-        }
-
-        override fun onBytesReceived(endpointId: String, bytes: ByteArray) {
-            when (val frame = TransportFrameCodec.decode(bytes)) {
-                is DecodedTransportFrame.Hello -> handleIncomingHello(endpointId, frame.handshake)
-                is DecodedTransportFrame.AppData -> handleIncomingAppData(endpointId, frame.payload)
-                is DecodedTransportFrame.Invalid -> {
-                    // Drop malformed or oversized frames silently.
+                when (decoded) {
+                    is DecodedTransportFrame.Ping -> {
+                        // Heartbeat handled strictly at transport layer; bypasses MessageRouter.
+                    }
+                    is DecodedTransportFrame.Hello -> handleIncomingHello(endpointId, decoded.handshake)
+                    is DecodedTransportFrame.AppData -> handleIncomingAppData(endpointId, decoded.payload)
+                    is DecodedTransportFrame.Invalid -> Unit
                 }
             }
+
+            override fun onPayloadTransferSuccess(endpointId: String) {
+                synchronized(lock) {
+                    consecutiveTransferFailures[endpointId] = 0
+                }
+            }
+
+            override fun onPayloadTransferFailure(endpointId: String) {
+                recordTransferFailureAndMaybeEvict(endpointId)
+            }
         }
-    }
 
     init {
         transport = NearbyConnectionsTransport(context, transportListener)
@@ -296,6 +305,14 @@ class ConnectionManager(
             }
         }
 
+        // 5-second PING keep-alive + 15-second zombie-link eviction loop
+        scope.launch {
+            while (isActive) {
+                delay(PING_INTERVAL_MS)
+                sendHeartbeatsAndEvictZombies()
+            }
+        }
+
         // Periodic self-healing watchdog for radios and pending discovered peers
         scope.launch {
             while (isActive) {
@@ -308,9 +325,97 @@ class ConnectionManager(
         }
     }
 
+    private fun sendHeartbeatsAndEvictZombies() {
+        val now = System.currentTimeMillis()
+        val staleEndpoints = mutableListOf<String>()
+        val healthyEndpoints = mutableListOf<String>()
+
+        synchronized(lock) {
+            for (ep in endpointRegistry.connectedEndpointIds()) {
+                val lastSeen = endpointLastSeenMs[ep] ?: now.also { endpointLastSeenMs[ep] = it }
+                if (now - lastSeen > ZOMBIE_INACTIVITY_TIMEOUT_MS) {
+                    staleEndpoints.add(ep)
+                } else {
+                    healthyEndpoints.add(ep)
+                }
+            }
+            // Also evict stuck handshakes that never completed HELLO within 15s
+            for (ep in awaitingHelloEndpoints.toList()) {
+                val lastSeen = endpointLastSeenMs[ep] ?: now
+                if (now - lastSeen > ZOMBIE_INACTIVITY_TIMEOUT_MS) {
+                    staleEndpoints.add(ep)
+                }
+            }
+        }
+
+        for (zombieEp in staleEndpoints.distinct()) {
+            evictZombieEndpoint(zombieEp, "link timeout")
+        }
+
+        if (healthyEndpoints.isNotEmpty()) {
+            val pingBytes = TransportFrameCodec.encodePing()
+            for (ep in healthyEndpoints) {
+                transport.sendBytes(
+                    endpointId = ep,
+                    bytes = pingBytes,
+                    onFailure = { _, _ ->
+                        recordTransferFailureAndMaybeEvict(ep)
+                    }
+                )
+            }
+        }
+    }
+
+    private fun recordTransferFailureAndMaybeEvict(endpointId: String) {
+        val shouldEvict = synchronized(lock) {
+            val isTracked = endpointRegistry.getNodeId(endpointId) != null ||
+                awaitingHelloEndpoints.contains(endpointId)
+            if (!isTracked) {
+                false
+            } else {
+                val updated = (consecutiveTransferFailures[endpointId] ?: 0) + 1
+                consecutiveTransferFailures[endpointId] = updated
+                updated >= MAX_CONSECUTIVE_TRANSFER_FAILURES
+            }
+        }
+
+        if (shouldEvict) {
+            evictZombieEndpoint(endpointId, "repeated transfer failure")
+        }
+    }
+
+    private fun evictZombieEndpoint(endpointId: String, reason: String) {
+        transport.disconnect(endpointId)
+        synchronized(lock) {
+            cleanupDisconnectedEndpointLocked(endpointId, reasonSuffix = reason)
+            publishStateLocked()
+        }
+        ensureAutoMeshRunning()
+    }
+
+    private fun cleanupDisconnectedEndpointLocked(endpointId: String, reasonSuffix: String) {
+        cancelScheduledConnectLocked(endpointId)
+        inFlightRequests.remove(endpointId)
+        connectingEndpoints.remove(endpointId)
+        awaitingHelloEndpoints.remove(endpointId)
+        preHelloAppFrameBuffer.remove(endpointId)
+        discoveredByEndpoint.remove(endpointId)
+        endpointLastSeenMs.remove(endpointId)
+        consecutiveTransferFailures.remove(endpointId)
+
+        val disconnectedNodeId = endpointRegistry.unbindByEndpoint(endpointId)
+        val peerName = disconnectedNodeId?.let { endpointRegistry.getPeer(it)?.displayName }
+        statusMessage = if (peerName != null) {
+            "$peerName disconnected ($reasonSuffix) — auto-scanning"
+        } else {
+            "Peer disconnected ($reasonSuffix) — auto-scanning"
+        }
+        refreshStatusMessageLocked()
+    }
+
     /**
      * Automatically starts simultaneous advertising and discovery whenever onboarding is
-     * complete and all required Nearby permissions are granted. Safe to call repeatedly.
+     * complete and all required Nearby permissions are granted.
      */
     fun ensureAutoMeshRunning() {
         if (!identityRepository.identity.value.onboardingCompleted) return
@@ -357,9 +462,6 @@ class ConnectionManager(
         }
     }
 
-    /**
-     * Refreshes Nearby discovery scan while keeping active mesh connections alive.
-     */
     fun refreshDiscovery() {
         val snapshot = permissionManager.evaluate()
         if (!snapshot.allGranted) {
@@ -491,7 +593,6 @@ class ConnectionManager(
                             discoveredByEndpoint.remove(endpointId)
                         }
                         ConnectionsStatusCodes.STATUS_ENDPOINT_UNKNOWN -> {
-                            // Endpoint rotated or moved away; wait for fresh discovery
                             discoveredByEndpoint.remove(endpointId)
                         }
                         else -> {
@@ -553,7 +654,10 @@ class ConnectionManager(
             endpointId = endpointId,
             bytes = frame,
             onSuccess = { onResult?.invoke(true) },
-            onFailure = { _, _ -> onResult?.invoke(false) }
+            onFailure = { _, _ ->
+                recordTransferFailureAndMaybeEvict(endpointId)
+                onResult?.invoke(false)
+            }
         )
         return true
     }
@@ -573,6 +677,8 @@ class ConnectionManager(
                 synchronized(lock) {
                     awaitingHelloEndpoints.remove(endpointId)
                     preHelloAppFrameBuffer.remove(endpointId)
+                    endpointLastSeenMs.remove(endpointId)
+                    consecutiveTransferFailures.remove(endpointId)
                     lastError = "Identity handshake failed: $msg"
                     refreshStatusMessageLocked()
                     publishStateLocked()
@@ -592,13 +698,15 @@ class ConnectionManager(
         val boundPeer: PeerNode
         val bufferedFrames: List<ByteArray>
         synchronized(lock) {
+            val now = System.currentTimeMillis()
             cancelScheduledConnectLocked(endpointId)
             inFlightRequests.remove(endpointId)
             connectingEndpoints.remove(endpointId)
             awaitingHelloEndpoints.remove(endpointId)
             discoveredByEndpoint.remove(endpointId)
+            endpointLastSeenMs[endpointId] = now
+            consecutiveTransferFailures[endpointId] = 0
 
-            // Also remove any stale discovered entries matching this peer's short tag
             val remoteShort = hello.nodeId.take(8).lowercase()
             val matchingDiscovered = discoveredByEndpoint.entries
                 .filter { it.value.shortNodeTag?.lowercase() == remoteShort }
@@ -612,7 +720,7 @@ class ConnectionManager(
                 endpointId = endpointId,
                 nodeId = hello.nodeId,
                 displayName = hello.displayName,
-                nowMs = System.currentTimeMillis()
+                nowMs = now
             )
             bufferedFrames = preHelloAppFrameBuffer.remove(endpointId)?.toList().orEmpty()
             lastError = null
@@ -700,5 +808,9 @@ class ConnectionManager(
         private const val RETRY_JITTER_MIN_MS = 2_200L
         private const val RETRY_JITTER_MAX_MS = 3_600L
         private const val AUTO_HEAL_INTERVAL_MS = 8_000L
+
+        private const val PING_INTERVAL_MS = 5_000L
+        private const val ZOMBIE_INACTIVITY_TIMEOUT_MS = 15_000L
+        private const val MAX_CONSECUTIVE_TRANSFER_FAILURES = 2
     }
 }

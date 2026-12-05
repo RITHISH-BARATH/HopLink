@@ -43,11 +43,22 @@ object HopLinkConstants {
     /** Allowed future clock skew (5 minutes) between offline phones without NTP sync. */
     const val MAX_CLOCK_SKEW_MS: Long = 5L * 60L * 1000L
 
-    /** Default retry spacing for unacknowledged outbound messages. */
-    const val DEFAULT_RETRY_INTERVAL_MS: Long = 15_000L
+    /**
+     * Stepped retry backoff schedule for unacknowledged `TEXT` / `SOS` packets:
+     * - Attempt 1 at `0s` (direct send if connected, else flood)
+     * - Retry 1 at `+3s` (Direct-Link Failover: flood all connected neighbors)
+     * - Retry 2 at `+6s` (flood all connected neighbors)
+     * - Retry 3 at `+10s` (flood all connected neighbors, then +10s wait before FAILED)
+     */
+    val RETRY_BACKOFF_SCHEDULE_MS: List<Long> = listOf(3_000L, 6_000L, 10_000L)
 
-    /** Default maximum transmission attempts before marking an outbound message FAILED. */
-    const val DEFAULT_MAX_RETRIES: Int = 3
+    const val FIRST_FAILOVER_RETRY_MS: Long = 3_000L
+
+    /** Legacy fallback retry spacing when a fixed custom interval is specified. */
+    const val DEFAULT_RETRY_INTERVAL_MS: Long = 3_000L
+
+    /** Default maximum transmission attempts (1 initial + 3 stepped retries). */
+    const val DEFAULT_MAX_RETRIES: Int = 4
 
     /** Upper bound on buffered packets in the store-and-forward queue. */
     const val MAX_FORWARD_QUEUE_SIZE: Int = 256

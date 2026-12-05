@@ -65,8 +65,10 @@ class RoomForwardingQueueStore(
 
     override fun purgeExpired(nowMs: Long): Int {
         val removed = cache.purgeExpired(nowMs)
-        dbWriteScope.launch {
-            dao.deleteExpired(nowMs)
+        if (removed > 0) {
+            dbWriteScope.launch {
+                dao.deleteExpired(nowMs)
+            }
         }
         return removed
     }

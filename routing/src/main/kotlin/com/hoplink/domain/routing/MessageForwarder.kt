@@ -50,7 +50,8 @@ object MessageForwarder {
         packet: MeshPacket,
         connectedPeerNodeIds: Set<String>,
         excludedNodeIds: Set<String>,
-        neighborFilter: NeighborFilter
+        neighborFilter: NeighborFilter,
+        floodAllEligible: Boolean = false
     ): Set<String> {
         val eligible = connectedPeerNodeIds.asSequence()
             .filter { peerId -> peerId.isNotBlank() }
@@ -61,7 +62,7 @@ object MessageForwarder {
             .filter { peerId -> neighborFilter.canCommunicate(localNodeId, peerId) }
             .toSet()
 
-        if (packet.recipientNodeId in eligible) {
+        if (!floodAllEligible && packet.recipientNodeId in eligible) {
             return setOf(packet.recipientNodeId)
         }
         return eligible
