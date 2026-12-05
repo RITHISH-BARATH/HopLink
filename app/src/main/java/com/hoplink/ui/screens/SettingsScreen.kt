@@ -61,6 +61,7 @@ fun SettingsScreen(
         mutableStateOf(identity.displayName)
     }
     var manualAllowedInput by rememberSaveable { mutableStateOf("") }
+    var feedbackBanner by rememberSaveable { mutableStateOf<String?>(null) }
 
     // Combine known peers by persistent nodeId so checkboxes cover connected, disconnected, and mesh-announced peers
     val knownPeersByNodeId = linkedMapOf<String, String>()
@@ -108,9 +109,15 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(modifier = Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Button(
-                            onClick = { onSaveDisplayName(editedName) },
+                            onClick = {
+                                onSaveDisplayName(editedName)
+                                feedbackBanner = "Display name saved."
+                            },
                             enabled = editedName.isNotBlank() && editedName.trim() != identity.displayName
                         ) {
                             Text("Save Name")
@@ -118,10 +125,27 @@ fun SettingsScreen(
                         OutlinedButton(
                             onClick = {
                                 clipboard.setText(AnnotatedString(identity.nodeId))
+                                feedbackBanner = "Full Node ID copied to clipboard."
                             }
                         ) {
-                            Text("Copy Node ID")
+                            Text("Copy Full ID")
                         }
+                        OutlinedButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString("#${identity.nodeId.take(8)}"))
+                                feedbackBanner = "Short tag #${identity.nodeId.take(8)} copied."
+                            }
+                        ) {
+                            Text("Copy #Tag")
+                        }
+                    }
+                    feedbackBanner?.let { note ->
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = note,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
                     }
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
@@ -310,12 +334,28 @@ fun SettingsScreen(
 
                         Spacer(modifier = Modifier.height(12.dp))
                         OutlinedButton(
-                            onClick = onAnnouncePresence,
+                            onClick = {
+                                onAnnouncePresence()
+                                feedbackBanner = "Presence broadcast sent to allowed neighbors."
+                            },
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("Broadcast Presence Across Allowed Neighbors")
                         }
                     }
+                }
+            }
+
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text("About HopLink", style = MaterialTheme.typography.titleMedium)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "HopLink v0.1.0 • Native Android offline multi-hop messaging\n" +
+                            "Transport: Google Nearby Connections (P2P_CLUSTER)\n" +
+                            "Persistence: Local Room SQLite (hoplink.db, zero central server)",
+                        style = MaterialTheme.typography.labelMedium
+                    )
                 }
             }
         }

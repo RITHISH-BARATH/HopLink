@@ -23,6 +23,7 @@ import com.hoplink.domain.messaging.ConversationSummary
 import com.hoplink.domain.messaging.MeshPeerEntry
 import com.hoplink.domain.messaging.MessageRepository
 import com.hoplink.domain.messaging.RoutingDiagnosticEvent
+import com.hoplink.domain.messaging.StorageQueueSnapshot
 import com.hoplink.domain.model.NodeIdentity
 import com.hoplink.domain.routing.NeighborFilter
 import com.hoplink.domain.routing.RoutingMetrics
@@ -43,6 +44,7 @@ fun HopLinkNavHost(
     conversations: List<ConversationSummary>,
     meshPeers: List<MeshPeerEntry>,
     routingMetrics: RoutingMetrics,
+    storageQueues: StorageQueueSnapshot,
     demoConfig: DemoNeighborConfig,
     neighborFilter: NeighborFilter,
     recentDiagnostics: List<RoutingDiagnosticEvent>,
@@ -52,6 +54,7 @@ fun HopLinkNavHost(
     onUpdateDisplayName: (String) -> Unit,
     onUpdateDemoConfig: (Boolean, Set<String>, String?) -> Unit,
     onAnnouncePresence: () -> Unit,
+    onRunMaintenanceNow: () -> Unit,
     onStartRadios: () -> Unit,
     onStopRadios: () -> Unit,
     onRestartDiscovery: () -> Unit,
@@ -148,7 +151,10 @@ fun HopLinkNavHost(
 
             composable(HopLinkRoutes.NEARBY) {
                 NearbyDevicesScreen(
+                    localNodeId = identity.nodeId,
                     uiState = connectionUiState,
+                    demoConfig = demoConfig,
+                    neighborFilter = neighborFilter,
                     permissionManager = permissionManager,
                     onStartRadios = onStartRadios,
                     onStopRadios = onStopRadios,
@@ -168,8 +174,10 @@ fun HopLinkNavHost(
                     uiState = connectionUiState,
                     permissionManager = permissionManager,
                     routingMetrics = routingMetrics,
+                    storageQueues = storageQueues,
                     demoConfig = demoConfig,
-                    recentDiagnostics = recentDiagnostics
+                    recentDiagnostics = recentDiagnostics,
+                    onRunMaintenanceNow = onRunMaintenanceNow
                 )
             }
 

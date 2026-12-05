@@ -40,7 +40,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.hoplink.data.local.DemoNeighborConfig
 import com.hoplink.domain.model.PeerNode
+import com.hoplink.domain.routing.NeighborFilter
 import com.hoplink.network.ConnectionUiState
 import com.hoplink.network.DiscoveredPeerUi
 import com.hoplink.network.PermissionManager
@@ -48,7 +50,10 @@ import com.hoplink.network.PermissionManager
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NearbyDevicesScreen(
+    localNodeId: String,
     uiState: ConnectionUiState,
+    demoConfig: DemoNeighborConfig,
+    neighborFilter: NeighborFilter,
     permissionManager: PermissionManager,
     onStartRadios: () -> Unit,
     onStopRadios: () -> Unit,
@@ -97,6 +102,28 @@ fun NearbyDevicesScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            if (demoConfig.enabled) {
+                item {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer
+                        )
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                text = "Demo Neighbor Filter Active",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = "Radio links remain real, but packets only exchange with your ${demoConfig.allowedIdentifiers.size} selected neighbor(s) in Settings.",
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                }
+            }
+
             if (!permissionSnapshot.allGranted) {
                 item {
                     Card(
@@ -267,8 +294,10 @@ fun NearbyDevicesScreen(
                     items = uiState.connectedPeers,
                     key = { peer -> "connected-${peer.nodeId}" }
                 ) { peer ->
+                    val allowedByFilter = neighborFilter.canCommunicate(localNodeId, peer.nodeId)
                     ConnectedPeerCard(
                         peer = peer,
+                        allowedByDemoFilter = allowedByFilter,
                         onOpenChat = { onOpenChat(peer.nodeId) },
                         onDisconnect = { onDisconnectPeer(peer.nodeId) }
                     )
@@ -345,6 +374,7 @@ fun NearbyDevicesScreen(
 @Composable
 private fun ConnectedPeerCard(
     peer: PeerNode,
+    allowedByDemoFilter: Boolean,
     onOpenChat: () -> Unit,
     onDisconnect: () -> Unit
 ) {
@@ -367,6 +397,14 @@ private fun ConnectedPeerCard(
                 fontFamily = FontFamily.Monospace,
                 color = MaterialTheme.colorScheme.onPrimaryContainer
             )
+            if (!allowedByDemoFilter) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Direct packets blocked by Demo Neighbor Filter (multi-hop only)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
             Spacer(modifier = Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = onOpenChat) {

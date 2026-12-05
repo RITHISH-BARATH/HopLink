@@ -55,6 +55,15 @@ data class MeshPeerEntry(
 }
 
 /**
+ * Snapshot of live persistence & store-and-forward queue sizes for status diagnostics.
+ */
+data class StorageQueueSnapshot(
+    val pendingOutboundCount: Int = 0,
+    val bufferedRelayCount: Int = 0,
+    val activeSeenIdsCount: Int = 0
+)
+
+/**
  * Redacted diagnostic event for routing visibility during multi-phone tests.
  *
  * Security rule: NEVER include private message text/payloads in [summary].

@@ -55,6 +55,9 @@ class MeshMessagingEngine(
     private val _routingMetrics = MutableStateFlow(router.metrics())
     val routingMetrics: StateFlow<RoutingMetrics> = _routingMetrics.asStateFlow()
 
+    private val _storageQueues = MutableStateFlow(computeStorageQueues())
+    val storageQueues: StateFlow<StorageQueueSnapshot> = _storageQueues.asStateFlow()
+
     init {
         // 1. Incoming raw wire packets from verified peers
         scope.launch {
@@ -560,6 +563,18 @@ class MeshMessagingEngine(
 
     private fun refreshMetrics() {
         _routingMetrics.value = router.metrics()
+        _storageQueues.value = computeStorageQueues()
+    }
+
+    private fun computeStorageQueues(): StorageQueueSnapshot {
+        val pendingOutbound = router.outboundMessageStore.getAll().count { !it.isTerminal }
+        val bufferedRelay = router.forwardingQueueStore.allEntries().size
+        val seenCount = router.seenPacketStore.size()
+        return StorageQueueSnapshot(
+            pendingOutboundCount = pendingOutbound,
+            bufferedRelayCount = bufferedRelay,
+            activeSeenIdsCount = seenCount
+        )
     }
 
     private fun recordDiagnostic(

@@ -111,6 +111,26 @@ fun ChatScreen(
                 .padding(innerPadding)
                 .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
+            if (!isPeerDirectlyConnected) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp)
+                ) {
+                    Text(
+                        text = if (meshPeerEntry != null && meshPeerEntry.hopCount >= 1) {
+                            "Multi-hop path active via #${meshPeerEntry.viaPeerNodeId.take(8)} (${meshPeerEntry.hopCount} relay hop(s))."
+                        } else {
+                            "Peer not directly connected — messages will queue offline (Sending) and forward automatically when a path connects."
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+
             if (messages.isEmpty()) {
                 Column(
                     modifier = Modifier
@@ -246,16 +266,15 @@ private fun ChatMessageBubble(message: ChatMessage) {
                         style = MaterialTheme.typography.labelMedium
                     )
                     if (message.isOutgoing) {
-                        val isErrorState = message.status == MessageStatus.FAILED ||
-                            message.status == MessageStatus.EXPIRED
+                        val statusColor = when (message.status) {
+                            MessageStatus.DELIVERED -> MaterialTheme.colorScheme.primary
+                            MessageStatus.FAILED, MessageStatus.EXPIRED -> MaterialTheme.colorScheme.error
+                            else -> contentColor
+                        }
                         Text(
                             text = statusBadgeLabel(message.status),
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (isErrorState) {
-                                MaterialTheme.colorScheme.error
-                            } else {
-                                contentColor
-                            }
+                            color = statusColor
                         )
                     }
                 }

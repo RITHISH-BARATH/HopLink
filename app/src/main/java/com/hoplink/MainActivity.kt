@@ -29,6 +29,7 @@ class MainActivity : ComponentActivity() {
             val conversations by messageRepository.conversations.collectAsStateWithLifecycle()
             val meshPeers by messagingEngine.meshPeers.collectAsStateWithLifecycle()
             val routingMetrics by messagingEngine.routingMetrics.collectAsStateWithLifecycle()
+            val storageQueues by messagingEngine.storageQueues.collectAsStateWithLifecycle()
             val recentDiagnostics by messagingEngine.recentDiagnostics.collectAsStateWithLifecycle()
 
             val activeFilter = remember(demoConfig) {
@@ -42,6 +43,7 @@ class MainActivity : ComponentActivity() {
                     conversations = conversations,
                     meshPeers = meshPeers,
                     routingMetrics = routingMetrics,
+                    storageQueues = storageQueues,
                     demoConfig = demoConfig,
                     neighborFilter = activeFilter,
                     recentDiagnostics = recentDiagnostics,
@@ -56,6 +58,7 @@ class MainActivity : ComponentActivity() {
                         app.updateDemoNeighborConfig(enabled, allowedIds, roleHint)
                     },
                     onAnnouncePresence = { messagingEngine.announcePresence() },
+                    onRunMaintenanceNow = { messagingEngine.runMaintenanceTick() },
                     onStartRadios = { connectionManager.startMeshRadios() },
                     onStopRadios = { connectionManager.stopMeshRadios() },
                     onRestartDiscovery = { connectionManager.restartDiscovery() },

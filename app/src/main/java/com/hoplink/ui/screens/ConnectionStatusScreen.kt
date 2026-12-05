@@ -12,6 +12,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -29,6 +30,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.hoplink.data.local.DemoNeighborConfig
 import com.hoplink.domain.messaging.RoutingDiagnosticEvent
+import com.hoplink.domain.messaging.StorageQueueSnapshot
 import com.hoplink.domain.model.HopLinkConstants
 import com.hoplink.domain.model.NodeIdentity
 import com.hoplink.domain.routing.RoutingMetrics
@@ -43,11 +45,14 @@ fun ConnectionStatusScreen(
     uiState: ConnectionUiState,
     permissionManager: PermissionManager,
     routingMetrics: RoutingMetrics,
+    storageQueues: StorageQueueSnapshot,
     demoConfig: DemoNeighborConfig,
-    recentDiagnostics: List<RoutingDiagnosticEvent>
+    recentDiagnostics: List<RoutingDiagnosticEvent>,
+    onRunMaintenanceNow: () -> Unit
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     var permSnapshot by remember { mutableStateOf(permissionManager.evaluate()) }
+    var lastManualSweepText by remember { mutableStateOf<String?>(null) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -102,11 +107,11 @@ fun ConnectionStatusScreen(
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text("Multi-Hop Routing Counters", style = MaterialTheme.typography.titleMedium)
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text("Packets Relayed (relayedCount): ${routingMetrics.relayedCount}")
-                    Text("Duplicates Suppressed (droppedDuplicatesCount): ${routingMetrics.droppedDuplicatesCount}")
-                    Text("TTL Exhausted Drops (ttlExhaustedCount): ${routingMetrics.ttlExhaustedCount}")
+                    Text("Packets Relayed: ${routingMetrics.relayedCount}")
+                    Text("Duplicates Suppressed: ${routingMetrics.droppedDuplicatesCount}")
+                    Text("TTL Exhausted Drops: ${routingMetrics.ttlExhaustedCount}")
                     Text("Recipient ACKs Generated: ${routingMetrics.ackGeneratedCount}")
-                    Text("Verified ACKs Returned (ackReturnedCount): ${routingMetrics.ackReturnedCount}")
+                    Text("Verified ACKs Returned: ${routingMetrics.ackReturnedCount}")
                     Text("Blocked by Demo Filter: ${routingMetrics.blockedByFilterCount}")
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
@@ -114,11 +119,39 @@ fun ConnectionStatusScreen(
                             "Neighbor Policy: DEMO RESTRICTED (${demoConfig.allowedIdentifiers.size} allowed" +
                                 (demoConfig.roleHint?.let { ", $it" } ?: "") + ")"
                         } else {
-                            "Neighbor Policy: ALLOW_ALL (production default)"
+                            "Neighbor Policy: ALLOW_ALL (normal mesh)"
                         },
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
+                }
+            }
+
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text("Room Storage & Store-and-Forward Queues", style = MaterialTheme.typography.titleMedium)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text("Pending Outbound Messages (awaiting ACK): ${storageQueues.pendingOutboundCount}")
+                    Text("Buffered Relay Queue (store-and-forward): ${storageQueues.bufferedRelayCount}")
+                    Text("Active Seen Packet IDs (dedup cache): ${storageQueues.activeSeenIdsCount}")
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = {
+                            onRunMaintenanceNow()
+                            lastManualSweepText = "Retry & expiry cleanup executed."
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Run Retry / Cleanup Now")
+                    }
+                    lastManualSweepText?.let { feedback ->
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = feedback,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                 }
             }
 
