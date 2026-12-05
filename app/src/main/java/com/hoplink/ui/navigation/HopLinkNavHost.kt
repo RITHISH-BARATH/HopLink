@@ -203,6 +203,8 @@ fun HopLinkNavHost(
                     meshPeerEntry = meshPeerEntry,
                     messages = messages,
                     onSendMessage = { text -> onSendMessage(peerNodeId, text) },
+                    onDeleteMessages = { ids -> messageRepository.deleteMessagesByIds(ids) },
+                    onDeleteAllMessages = { messageRepository.deleteConversationMessages(peerNodeId) },
                     onBack = { navController.popBackStack() }
                 )
             }

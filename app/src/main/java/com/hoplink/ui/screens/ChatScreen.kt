@@ -1,5 +1,8 @@
 package com.hoplink.ui.screens
 
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,13 +20,26 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.Button
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -48,7 +64,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun ChatScreen(
     peerNodeId: String,
@@ -58,8 +74,13 @@ fun ChatScreen(
     meshPeerEntry: MeshPeerEntry?,
     messages: List<ChatMessage>,
     onSendMessage: (String) -> Unit,
+    onDeleteMessages: (List<String>) -> Unit,
+    onDeleteAllMessages: () -> Unit,
     onBack: () -> Unit
 ) {
+    val selectedIds = remember(peerNodeId) { mutableStateListOf<String>() }
+    var showDeleteAll by remember { mutableStateOf(false) }
+    val inSelection = selectedIds.isNotEmpty()
     var draftMessage by rememberSaveable(peerNodeId) { mutableStateOf("") }
     val listState = rememberLazyListState()
 
@@ -89,9 +110,43 @@ fun ChatScreen(
         }
     }
 
+    if (showDeleteAll) {
+        AlertDialog(
+            onDismissRequest = { showDeleteAll = false },
+            title = { Text("Delete all messages in this chat?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteAll = false
+                    selectedIds.clear()
+                    onDeleteAllMessages()
+                }) { Text("Delete All") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteAll = false }) { Text("Cancel") }
+            }
+        )
+    }
+
     Scaffold(
         topBar = {
-            TopAppBar(
+            if (inSelection) {
+                TopAppBar(
+                    title = { Text("${selectedIds.size} selected") },
+                    navigationIcon = {
+                        IconButton(onClick = { selectedIds.clear() }) {
+                            Icon(Icons.Filled.Close, contentDescription = "Clear selection")
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = {
+                            onDeleteMessages(selectedIds.toList())
+                            selectedIds.clear()
+                        }) {
+                            Icon(Icons.Filled.Delete, contentDescription = "Delete selected")
+                        }
+                    }
+                )
+            } else TopAppBar(
                 title = {
                     Column {
                         Text(resolvedTitle, style = MaterialTheme.typography.titleMedium)
@@ -113,6 +168,13 @@ fun ChatScreen(
                             contentDescription = "Back"
                         )
                     }
+                },
+                actions = {
+                    if (messages.isNotEmpty()) {
+                        IconButton(onClick = { showDeleteAll = true }) {
+                            Icon(Icons.Filled.Delete, contentDescription = "Delete all messages")
+                        }
+                    }
                 }
             )
         }
@@ -120,6 +182,7 @@ fun ChatScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.06f))
                 .padding(innerPadding)
                 .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
@@ -197,7 +260,17 @@ fun ChatScreen(
                         items = messages,
                         key = { msg -> msg.packetId }
                     ) { msg ->
-                        ChatMessageBubble(message = msg)
+                        val selected = msg.packetId in selectedIds
+                        ChatMessageBubble(
+                            message = msg,
+                            selected = selected,
+                            onClick = {
+                                if (inSelection) {
+                                    if (selected) selectedIds.remove(msg.packetId) else selectedIds.add(msg.packetId)
+                                }
+                            },
+                            onLongClick = { if (!selected) selectedIds.add(msg.packetId) }
+                        )
                     }
                 }
             }
@@ -228,16 +301,23 @@ fun ChatScreen(
                     .padding(top = 6.dp),
                 verticalAlignment = Alignment.Bottom
             ) {
-                OutlinedTextField(
+                TextField(
                     value = draftMessage,
                     onValueChange = { draftMessage = it },
                     placeholder = { Text("Message $resolvedTitle...") },
                     maxLines = 4,
                     isError = exceedsMaxBytes,
+                    shape = RoundedCornerShape(24.dp),
+                    colors = TextFieldDefaults.colors(
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                        errorIndicatorColor = Color.Transparent,
+                        disabledIndicatorColor = Color.Transparent
+                    ),
                     modifier = Modifier.weight(1f)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
-                Button(
+                FilledIconButton(
                     onClick = {
                         val trimmed = draftMessage.trim()
                         if (trimmed.isNotEmpty()) {
@@ -245,89 +325,95 @@ fun ChatScreen(
                             draftMessage = ""
                         }
                     },
-                    enabled = draftMessage.isNotBlank() && !exceedsMaxBytes
+                    enabled = draftMessage.isNotBlank() && !exceedsMaxBytes,
+                    shape = CircleShape,
+                    modifier = Modifier.size(52.dp)
                 ) {
-                    Text("Send")
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send")
                 }
             }
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ChatMessageBubble(message: ChatMessage) {
-    val containerColor = if (message.isOutgoing) {
-        MaterialTheme.colorScheme.primaryContainer
+private fun ChatMessageBubble(
+    message: ChatMessage,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val outgoing = message.isOutgoing
+    val containerColor = if (outgoing) {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
     } else {
-        MaterialTheme.colorScheme.secondaryContainer
+        MaterialTheme.colorScheme.surface
     }
-    val contentColor = if (message.isOutgoing) {
-        MaterialTheme.colorScheme.onPrimaryContainer
+    val contentColor = MaterialTheme.colorScheme.onSurface
+    val alignment = if (outgoing) Alignment.CenterEnd else Alignment.CenterStart
+    val shape = if (outgoing) {
+        RoundedCornerShape(topStart = 16.dp, topEnd = 4.dp, bottomStart = 16.dp, bottomEnd = 16.dp)
     } else {
-        MaterialTheme.colorScheme.onSecondaryContainer
-    }
-    val alignment = if (message.isOutgoing) Alignment.CenterEnd else Alignment.CenterStart
-    val shape = if (message.isOutgoing) {
-        RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp, bottomStart = 14.dp, bottomEnd = 4.dp)
-    } else {
-        RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp, bottomStart = 4.dp, bottomEnd = 14.dp)
+        RoundedCornerShape(topStart = 4.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 16.dp)
     }
 
     Box(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.25f) else Color.Transparent
+            )
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(vertical = 2.dp),
         contentAlignment = alignment
     ) {
         Surface(
             color = containerColor,
             contentColor = contentColor,
             shape = shape,
+            shadowElevation = if (outgoing) 0.dp else 1.dp,
             modifier = Modifier.widthIn(max = 310.dp)
         ) {
-            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                Text(
-                    text = message.text,
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = buildString {
-                        append("id:${message.packetId.take(8)}")
-                        append(" • hop:${message.hopCount}")
-                        append(" • ttl:${message.ttl}")
-                        message.ackHopCount?.let { ackHops ->
-                            append(" • ackHop:$ackHops")
-                        }
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    fontFamily = FontFamily.Monospace
-                )
-                Spacer(modifier = Modifier.height(2.dp))
+            Column(modifier = Modifier.padding(start = 12.dp, end = 10.dp, top = 8.dp, bottom = 5.dp)) {
+                Text(text = message.text, style = MaterialTheme.typography.bodyMedium)
                 Row(
+                    modifier = Modifier.align(Alignment.End),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    if (message.hopCount > 0) {
+                        Text(
+                            text = "${message.hopCount} hop",
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = contentColor.copy(alpha = 0.45f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Clip
+                        )
+                    }
                     Text(
                         text = formatExactTime(message.createdAtMs),
-                        style = MaterialTheme.typography.labelMedium
+                        fontSize = 10.sp,
+                        color = contentColor.copy(alpha = 0.6f)
                     )
-                    if (message.isOutgoing) {
-                        val statusColor = when (message.status) {
-                            MessageStatus.DELIVERED -> MaterialTheme.colorScheme.primary
-                            MessageStatus.FAILED, MessageStatus.EXPIRED -> MaterialTheme.colorScheme.error
-                            else -> contentColor
+                    if (outgoing) {
+                        val (label, color) = when (message.status) {
+                            MessageStatus.DELIVERED ->
+                                "✓✓" to MaterialTheme.colorScheme.primary
+                            MessageStatus.FAILED, MessageStatus.EXPIRED ->
+                                "!" to MaterialTheme.colorScheme.error
+                            MessageStatus.SENDING ->
+                                "🕓" to contentColor.copy(alpha = 0.6f)
+                            else -> "✓" to contentColor.copy(alpha = 0.6f)
                         }
-                        Text(
-                            text = statusBadgeLabel(message.status),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = statusColor
-                        )
+                        Text(text = label, fontSize = 11.sp, color = color)
                     }
                 }
             }
         }
     }
 }
-
 private fun formatExactTime(timestampMs: Long): String {
     val formatter = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     return formatter.format(Date(timestampMs))

@@ -34,6 +34,12 @@ interface MessageDao {
             "WHERE packetId = :packetId"
     )
     suspend fun markDelivered(packetId: String, deliveredAtMs: Long, ackHopCount: Int?)
+
+    @Query("DELETE FROM messages WHERE packetId IN (:ids)")
+    suspend fun deleteMessagesByIds(ids: List<String>)
+
+    @Query("DELETE FROM messages WHERE conversationPeerNodeId = :peerNodeId")
+    suspend fun deleteConversationMessages(peerNodeId: String)
 }
 
 @Dao

@@ -128,6 +128,17 @@ class RoomMessageRepository(
         return updated
     }
 
+    override fun deleteMessagesByIds(ids: List<String>) {
+        if (ids.isEmpty()) return
+        cache.deleteMessagesByIds(ids)
+        dbWriteScope.launch { messageDao.deleteMessagesByIds(ids) }
+    }
+
+    override fun deleteConversationMessages(peerNodeId: String) {
+        cache.deleteConversationMessages(peerNodeId)
+        dbWriteScope.launch { messageDao.deleteConversationMessages(peerNodeId) }
+    }
+
     private fun ChatMessage.toEntity(): MessageEntity = MessageEntity(
         packetId = packetId,
         conversationPeerNodeId = conversationPeerNodeId,

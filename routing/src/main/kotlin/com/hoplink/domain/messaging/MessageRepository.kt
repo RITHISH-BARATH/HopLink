@@ -55,4 +55,10 @@ interface MessageRepository {
     ): ChatMessage?
 
     fun updateStatus(packetId: String, newStatus: MessageStatus): ChatMessage?
+
+    /** Locally deletes the given messages only; routing state is unaffected. */
+    fun deleteMessagesByIds(ids: List<String>) {}
+
+    /** Locally deletes every message in a conversation; routing state is unaffected. */
+    fun deleteConversationMessages(peerNodeId: String) {}
 }

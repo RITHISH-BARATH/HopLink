@@ -140,6 +140,22 @@ class InMemoryMessageRepository : MessageRepository {
             updated
         }
 
+    override fun deleteMessagesByIds(ids: List<String>) {
+        if (ids.isEmpty()) return
+        synchronized(lock) {
+            var changed = false
+            for (id in ids) if (messagesByPacketId.remove(id) != null) changed = true
+            if (changed) publishSnapshotsLocked()
+        }
+    }
+
+    override fun deleteConversationMessages(peerNodeId: String) {
+        synchronized(lock) {
+            val removed = messagesByPacketId.values.removeAll { it.conversationPeerNodeId == peerNodeId }
+            if (removed) publishSnapshotsLocked()
+        }
+    }
+
     private fun publishSnapshotsLocked() {
         val snapshot = messagesByPacketId.values.toList()
         allMessagesFlow.value = snapshot
