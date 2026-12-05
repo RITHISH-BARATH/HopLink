@@ -19,14 +19,10 @@ import kotlinx.coroutines.launch
 import kotlin.random.Random
 
 /**
- * Fully automatic Google Nearby Connections (`Strategy.P2P_CLUSTER`) mesh manager
- * with active zombie-link detection and eviction:
+ * Fully automatic Google Nearby Connections (`Strategy.P2P_CLUSTER`) mesh manager.
  *
- * - Sends a 1-byte `PING` keep-alive every 5 seconds to all connected endpoints.
- * - Updates `lastSeenMs` per endpoint on every incoming `PING`, `HELLO`, or `APP_DATA`.
- * - Evicts any connected endpoint silent for > 15 seconds via `disconnectFromEndpoint`.
- * - Evicts any endpoint immediately on 2 consecutive `PayloadTransferUpdate.Status.FAILURE`
- *   events (resetting the failure count on `SUCCESS` or any incoming payload).
+ * Peers are marked connected only after Nearby confirms the connection and a verified
+ * `HELLO` handshake binds its persistent `nodeId` in [EndpointRegistry].
  */
 class ConnectionManager(
     context: Context,
@@ -52,9 +48,6 @@ class ConnectionManager(
     private val awaitingHelloEndpoints = LinkedHashSet<String>()
     private val scheduledConnectJobs = HashMap<String, Job>()
     private val preHelloAppFrameBuffer = LinkedHashMap<String, ArrayDeque<ByteArray>>()
-
-    private val endpointLastSeenMs = HashMap<String, Long>()
-    private val consecutiveTransferFailures = HashMap<String, Int>()
 
     private val _uiState = MutableStateFlow(ConnectionUiState())
     val uiState: StateFlow<ConnectionUiState> = _uiState.asStateFlow()
@@ -211,8 +204,6 @@ class ConnectionManager(
                     when (statusCode) {
                         ConnectionsStatusCodes.STATUS_OK -> {
                             discoveredByEndpoint.remove(endpointId)
-                            endpointLastSeenMs[endpointId] = System.currentTimeMillis()
-                            consecutiveTransferFailures[endpointId] = 0
                             lastError = null
                             if (endpointRegistry.getNodeId(endpointId) == null) {
                                 awaitingHelloEndpoints.add(endpointId)
@@ -225,8 +216,6 @@ class ConnectionManager(
                         }
 
                         else -> {
-                            endpointLastSeenMs.remove(endpointId)
-                            consecutiveTransferFailures.remove(endpointId)
                             discoveredByEndpoint[endpointId]?.let { existing ->
                                 discoveredByEndpoint[endpointId] = existing.copy(
                                     connectionPhase = "Retrying..."
@@ -253,15 +242,7 @@ class ConnectionManager(
             }
 
             override fun onBytesReceived(endpointId: String, bytes: ByteArray) {
-                val decoded = TransportFrameCodec.decode(bytes)
-                if (decoded !is DecodedTransportFrame.Invalid) {
-                    synchronized(lock) {
-                        endpointLastSeenMs[endpointId] = System.currentTimeMillis()
-                        consecutiveTransferFailures[endpointId] = 0
-                    }
-                }
-
-                when (decoded) {
+                when (val decoded = TransportFrameCodec.decode(bytes)) {
                     is DecodedTransportFrame.Ping -> {
                         // Heartbeat handled strictly at transport layer; bypasses MessageRouter.
                     }
@@ -271,15 +252,6 @@ class ConnectionManager(
                 }
             }
 
-            override fun onPayloadTransferSuccess(endpointId: String) {
-                synchronized(lock) {
-                    consecutiveTransferFailures[endpointId] = 0
-                }
-            }
-
-            override fun onPayloadTransferFailure(endpointId: String) {
-                recordTransferFailureAndMaybeEvict(endpointId)
-            }
         }
 
     init {
@@ -305,14 +277,6 @@ class ConnectionManager(
             }
         }
 
-        // 5-second PING keep-alive + 15-second zombie-link eviction loop
-        scope.launch {
-            while (isActive) {
-                delay(PING_INTERVAL_MS)
-                sendHeartbeatsAndEvictZombies()
-            }
-        }
-
         // Periodic self-healing watchdog for radios and pending discovered peers
         scope.launch {
             while (isActive) {
@@ -325,74 +289,6 @@ class ConnectionManager(
         }
     }
 
-    private fun sendHeartbeatsAndEvictZombies() {
-        val now = System.currentTimeMillis()
-        val staleEndpoints = mutableListOf<String>()
-        val healthyEndpoints = mutableListOf<String>()
-
-        synchronized(lock) {
-            for (ep in endpointRegistry.connectedEndpointIds()) {
-                val lastSeen = endpointLastSeenMs[ep] ?: now.also { endpointLastSeenMs[ep] = it }
-                if (now - lastSeen > ZOMBIE_INACTIVITY_TIMEOUT_MS) {
-                    staleEndpoints.add(ep)
-                } else {
-                    healthyEndpoints.add(ep)
-                }
-            }
-            // Also evict stuck handshakes that never completed HELLO within 15s
-            for (ep in awaitingHelloEndpoints.toList()) {
-                val lastSeen = endpointLastSeenMs[ep] ?: now
-                if (now - lastSeen > ZOMBIE_INACTIVITY_TIMEOUT_MS) {
-                    staleEndpoints.add(ep)
-                }
-            }
-        }
-
-        for (zombieEp in staleEndpoints.distinct()) {
-            evictZombieEndpoint(zombieEp, "link timeout")
-        }
-
-        if (healthyEndpoints.isNotEmpty()) {
-            val pingBytes = TransportFrameCodec.encodePing()
-            for (ep in healthyEndpoints) {
-                transport.sendBytes(
-                    endpointId = ep,
-                    bytes = pingBytes,
-                    onFailure = { _, _ ->
-                        recordTransferFailureAndMaybeEvict(ep)
-                    }
-                )
-            }
-        }
-    }
-
-    private fun recordTransferFailureAndMaybeEvict(endpointId: String) {
-        val shouldEvict = synchronized(lock) {
-            val isTracked = endpointRegistry.getNodeId(endpointId) != null ||
-                awaitingHelloEndpoints.contains(endpointId)
-            if (!isTracked) {
-                false
-            } else {
-                val updated = (consecutiveTransferFailures[endpointId] ?: 0) + 1
-                consecutiveTransferFailures[endpointId] = updated
-                updated >= MAX_CONSECUTIVE_TRANSFER_FAILURES
-            }
-        }
-
-        if (shouldEvict) {
-            evictZombieEndpoint(endpointId, "repeated transfer failure")
-        }
-    }
-
-    private fun evictZombieEndpoint(endpointId: String, reason: String) {
-        transport.disconnect(endpointId)
-        synchronized(lock) {
-            cleanupDisconnectedEndpointLocked(endpointId, reasonSuffix = reason)
-            publishStateLocked()
-        }
-        ensureAutoMeshRunning()
-    }
-
     private fun cleanupDisconnectedEndpointLocked(endpointId: String, reasonSuffix: String) {
         cancelScheduledConnectLocked(endpointId)
         inFlightRequests.remove(endpointId)
@@ -400,9 +296,6 @@ class ConnectionManager(
         awaitingHelloEndpoints.remove(endpointId)
         preHelloAppFrameBuffer.remove(endpointId)
         discoveredByEndpoint.remove(endpointId)
-        endpointLastSeenMs.remove(endpointId)
-        consecutiveTransferFailures.remove(endpointId)
-
         val disconnectedNodeId = endpointRegistry.unbindByEndpoint(endpointId)
         val peerName = disconnectedNodeId?.let { endpointRegistry.getPeer(it)?.displayName }
         statusMessage = if (peerName != null) {
@@ -654,10 +547,7 @@ class ConnectionManager(
             endpointId = endpointId,
             bytes = frame,
             onSuccess = { onResult?.invoke(true) },
-            onFailure = { _, _ ->
-                recordTransferFailureAndMaybeEvict(endpointId)
-                onResult?.invoke(false)
-            }
+            onFailure = { _, _ -> onResult?.invoke(false) }
         )
         return true
     }
@@ -677,8 +567,6 @@ class ConnectionManager(
                 synchronized(lock) {
                     awaitingHelloEndpoints.remove(endpointId)
                     preHelloAppFrameBuffer.remove(endpointId)
-                    endpointLastSeenMs.remove(endpointId)
-                    consecutiveTransferFailures.remove(endpointId)
                     lastError = "Identity handshake failed: $msg"
                     refreshStatusMessageLocked()
                     publishStateLocked()
@@ -704,8 +592,6 @@ class ConnectionManager(
             connectingEndpoints.remove(endpointId)
             awaitingHelloEndpoints.remove(endpointId)
             discoveredByEndpoint.remove(endpointId)
-            endpointLastSeenMs[endpointId] = now
-            consecutiveTransferFailures[endpointId] = 0
 
             val remoteShort = hello.nodeId.take(8).lowercase()
             val matchingDiscovered = discoveredByEndpoint.entries
@@ -809,8 +695,5 @@ class ConnectionManager(
         private const val RETRY_JITTER_MAX_MS = 3_600L
         private const val AUTO_HEAL_INTERVAL_MS = 8_000L
 
-        private const val PING_INTERVAL_MS = 5_000L
-        private const val ZOMBIE_INACTIVITY_TIMEOUT_MS = 15_000L
-        private const val MAX_CONSECUTIVE_TRANSFER_FAILURES = 2
     }
 }
