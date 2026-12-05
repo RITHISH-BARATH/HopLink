@@ -34,6 +34,7 @@ interface ForwardingQueueStore {
     fun upsert(entry: QueuedRelayEntry)
     fun getPendingForPeer(peerNodeId: String, nowMs: Long): List<QueuedRelayEntry>
     fun recordSentToPeers(packetId: String, peerNodeIds: Set<String>)
+    fun removeSentToPeer(packetId: String, peerNodeId: String)
     fun remove(packetId: String)
     fun purgeExpired(nowMs: Long): Int
     fun allEntries(): List<QueuedRelayEntry>
@@ -70,6 +71,7 @@ interface OutboundMessageStore {
     fun get(packetId: String): OutboundMessageRecord?
     fun getAll(): List<OutboundMessageRecord>
     fun markTransmitted(packetId: String, peerNodeIds: Set<String>, nowMs: Long): OutboundMessageRecord?
+    fun revertPeerTransmissionFailure(packetId: String, failedPeerNodeId: String): OutboundMessageRecord?
     fun markRelayed(packetId: String): OutboundMessageRecord?
     fun markDelivered(packetId: String, ackPacket: MeshPacket, nowMs: Long): OutboundMessageRecord?
     fun markFailed(packetId: String): OutboundMessageRecord?
@@ -162,6 +164,12 @@ class InMemoryForwardingQueueStore(
     }
 
     @Synchronized
+    override fun removeSentToPeer(packetId: String, peerNodeId: String) {
+        val current = entries[packetId] ?: return
+        entries[packetId] = current.copy(sentToNodeIds = current.sentToNodeIds - peerNodeId)
+    }
+
+    @Synchronized
     override fun remove(packetId: String) {
         entries.remove(packetId)
     }
@@ -216,6 +224,28 @@ class InMemoryOutboundMessageStore : OutboundMessageStore {
             attemptCount = current.attemptCount + 1,
             lastAttemptAtMs = nowMs,
             sentToPeerNodeIds = current.sentToPeerNodeIds + peerNodeIds
+        )
+        records[packetId] = updated
+        return updated
+    }
+
+    @Synchronized
+    override fun revertPeerTransmissionFailure(
+        packetId: String,
+        failedPeerNodeId: String
+    ): OutboundMessageRecord? {
+        val current = records[packetId] ?: return null
+        if (current.isTerminal) return current
+
+        val remainingPeers = current.sentToPeerNodeIds - failedPeerNodeId
+        val nextStatus = when {
+            remainingPeers.isNotEmpty() -> current.status
+            current.attemptCount >= current.maxRetries -> MessageStatus.FAILED
+            else -> MessageStatus.SENDING
+        }
+        val updated = current.copy(
+            status = nextStatus,
+            sentToPeerNodeIds = remainingPeers
         )
         records[packetId] = updated
         return updated

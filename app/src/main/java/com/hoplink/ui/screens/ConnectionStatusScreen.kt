@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.hoplink.domain.messaging.RoutingDiagnosticEvent
 import com.hoplink.domain.model.HopLinkConstants
 import com.hoplink.domain.model.NodeIdentity
 import com.hoplink.network.AdvertisedEndpointCodec
@@ -38,7 +39,8 @@ import com.hoplink.network.PermissionManager
 fun ConnectionStatusScreen(
     identity: NodeIdentity,
     uiState: ConnectionUiState,
-    permissionManager: PermissionManager
+    permissionManager: PermissionManager,
+    recentDiagnostics: List<RoutingDiagnosticEvent>
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     var permSnapshot by remember { mutableStateOf(permissionManager.evaluate()) }
@@ -96,7 +98,7 @@ fun ConnectionStatusScreen(
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text("Nearby Radio & Permissions", style = MaterialTheme.typography.titleMedium)
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text("Permissions: ${if (permSnapshot.allGranted) "Granted" else "Missing (${permSnapshot.missingFriendlyNames.joinToString()})"} ")
+                    Text("Permissions: ${if (permSnapshot.allGranted) "Granted" else "Missing (${permSnapshot.missingFriendlyNames.joinToString()})"}")
                     if (permSnapshot.locationToggleRequiredAndOff) {
                         Text(
                             text = "Location Switch: OFF (Required on Android 12 and lower)",
@@ -117,6 +119,31 @@ fun ConnectionStatusScreen(
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.error
                         )
+                    }
+                }
+            }
+
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = "Packet Activity (Payload-Redacted)",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    if (recentDiagnostics.isEmpty()) {
+                        Text(
+                            text = "No packets sent or received yet in this session.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    } else {
+                        recentDiagnostics.take(15).forEach { event ->
+                            Text(
+                                text = "• ${event.summary}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(vertical = 2.dp)
+                            )
+                        }
                     }
                 }
             }

@@ -1,5 +1,6 @@
 package com.hoplink.ui.navigation
 
+import android.net.Uri
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Devices
@@ -18,7 +19,7 @@ object HopLinkRoutes {
     const val SETTINGS = "settings"
     const val CHAT = "chat/{peerNodeId}"
 
-    fun chatRoute(peerNodeId: String): String = "chat/$peerNodeId"
+    fun chatRoute(peerNodeId: String): String = "chat/${Uri.encode(peerNodeId)}"
 }
 
 enum class TopLevelTab(

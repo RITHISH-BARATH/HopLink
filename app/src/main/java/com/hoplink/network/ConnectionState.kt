@@ -41,27 +41,6 @@ data class PendingConnectionApproval(
 )
 
 /**
- * Raw application bytes received from a verified connected peer (`fromNodeId`).
- * Used by Phase 4+ to feed `MessageRouter.onRawPacketReceived(...)`.
- */
-data class IncomingBytes(
-    val fromNodeId: String,
-    val bytes: ByteArray
-) {
-    override fun equals(other: Any?): Boolean {
-        if (this === other) return true
-        if (other !is IncomingBytes) return false
-        return fromNodeId == other.fromNodeId && bytes.contentEquals(other.bytes)
-    }
-
-    override fun hashCode(): Int {
-        var result = fromNodeId.hashCode()
-        result = 31 * result + bytes.contentHashCode()
-        return result
-    }
-}
-
-/**
  * Complete reactive UI state exposed by [ConnectionManager].
  */
 data class ConnectionUiState(

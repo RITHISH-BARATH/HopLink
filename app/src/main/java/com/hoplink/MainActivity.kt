@@ -17,15 +17,22 @@ class MainActivity : ComponentActivity() {
         val identityRepo = app.identityRepository
         val connectionManager = app.connectionManager
         val permissionManager = app.permissionManager
+        val messageRepository = app.messageRepository
+        val messagingEngine = app.messagingEngine
 
         setContent {
             val identity by identityRepo.identity.collectAsStateWithLifecycle()
             val connectionUiState by connectionManager.uiState.collectAsStateWithLifecycle()
+            val conversations by messageRepository.conversations.collectAsStateWithLifecycle()
+            val recentDiagnostics by messagingEngine.recentDiagnostics.collectAsStateWithLifecycle()
 
             HopLinkTheme {
                 HopLinkNavHost(
                     identity = identity,
                     connectionUiState = connectionUiState,
+                    conversations = conversations,
+                    recentDiagnostics = recentDiagnostics,
+                    messageRepository = messageRepository,
                     permissionManager = permissionManager,
                     onCompleteOnboarding = { name -> identityRepo.completeOnboarding(name) },
                     onUpdateDisplayName = { name -> identityRepo.updateDisplayName(name) },
@@ -44,7 +51,10 @@ class MainActivity : ComponentActivity() {
                     onDisconnectPeer = { nodeId ->
                         connectionManager.disconnectPeer(nodeId)
                     },
-                    onDismissError = { connectionManager.clearError() }
+                    onDismissError = { connectionManager.clearError() },
+                    onSendMessage = { recipientNodeId, text ->
+                        messagingEngine.sendMessage(recipientNodeId, text)
+                    }
                 )
             }
         }

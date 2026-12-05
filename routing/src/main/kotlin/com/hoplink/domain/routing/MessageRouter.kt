@@ -446,6 +446,24 @@ class MessageRouter(
     }
 
     /**
+     * Records that a radio-level `sendBytes` attempt for [packetId] to [failedPeerNodeId]
+     * failed before delivery to that neighbor, allowing store-and-forward / retries to
+     * re-attempt or marking [MessageStatus.FAILED] if retries are exhausted.
+     */
+    @Synchronized
+    fun onTransmissionFailed(
+        packetId: String,
+        failedPeerNodeId: String
+    ): OutboundMessageRecord? {
+        forwardingQueueStore.removeSentToPeer(packetId, failedPeerNodeId)
+        val updated = outboundMessageStore.revertPeerTransmissionFailure(packetId, failedPeerNodeId)
+        if (updated?.status == MessageStatus.FAILED) {
+            forwardingQueueStore.remove(packetId)
+        }
+        return updated
+    }
+
+    /**
      * Purges expired entries across seen-packet history, store-and-forward queue, and
      * active outbound messages.
      */

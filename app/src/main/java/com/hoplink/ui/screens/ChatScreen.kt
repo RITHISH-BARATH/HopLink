@@ -1,13 +1,20 @@
 package com.hoplink.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Button
@@ -17,35 +24,68 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.hoplink.domain.messaging.ChatMessage
+import com.hoplink.domain.model.HopLinkConstants
+import com.hoplink.domain.model.MessageStatus
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
     peerNodeId: String,
+    peerDisplayName: String,
+    isPeerDirectlyConnected: Boolean,
+    messages: List<ChatMessage>,
+    onSendMessage: (String) -> Unit,
     onBack: () -> Unit
 ) {
-    var draftMessage by rememberSaveable { mutableStateOf("") }
+    var draftMessage by rememberSaveable(peerNodeId) { mutableStateOf("") }
+    val listState = rememberLazyListState()
+
+    val draftBytes = draftMessage.encodeToByteArray().size
+    val exceedsMaxBytes = draftBytes > HopLinkConstants.MAX_PAYLOAD_BYTES
+
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
+        }
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
                     Column {
-                        Text("Chat", style = MaterialTheme.typography.titleMedium)
+                        Text(peerDisplayName, style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "Node: ${peerNodeId.take(12)}",
-                            style = MaterialTheme.typography.labelMedium
+                            text = "#${peerNodeId.take(8)} • " +
+                                if (isPeerDirectlyConnected) {
+                                    "Direct peer connected"
+                                } else {
+                                    "Not directly connected (store & forward / mesh)"
+                                },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isPeerDirectlyConnected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
                         )
                     }
                 },
@@ -64,47 +104,162 @@ fun ChatScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(16.dp)
+                .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
+            if (messages.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = "No messages yet",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Send an offline text message below. Status changes to Delivered ✓ only when a genuine ACK packet returns from this recipient.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(
+                        items = messages,
+                        key = { msg -> msg.packetId }
+                    ) { msg ->
+                        ChatMessageBubble(message = msg)
+                    }
+                }
+            }
+
+            if (exceedsMaxBytes) {
                 Text(
-                    text = "No messages yet",
-                    style = MaterialTheme.typography.titleMedium
-                )
-                Text(
-                    text = "Real messaging and delivery acknowledgements will be connected in Phases 4–6.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(top = 8.dp)
+                    text = "Message exceeds ${HopLinkConstants.MAX_PAYLOAD_BYTES} byte limit ($draftBytes bytes)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(bottom = 4.dp)
                 )
             }
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                verticalAlignment = Alignment.Bottom
             ) {
                 OutlinedTextField(
                     value = draftMessage,
                     onValueChange = { draftMessage = it },
-                    placeholder = { Text("Type a message...") },
-                    enabled = false,
-                    singleLine = true,
+                    placeholder = { Text("Message $peerDisplayName...") },
+                    maxLines = 4,
+                    isError = exceedsMaxBytes,
                     modifier = Modifier.weight(1f)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Button(
-                    onClick = {},
-                    enabled = false
+                    onClick = {
+                        val trimmed = draftMessage.trim()
+                        if (trimmed.isNotEmpty()) {
+                            onSendMessage(trimmed)
+                            draftMessage = ""
+                        }
+                    },
+                    enabled = draftMessage.isNotBlank() && !exceedsMaxBytes
                 ) {
                     Text("Send")
                 }
             }
         }
     }
+}
+
+@Composable
+private fun ChatMessageBubble(message: ChatMessage) {
+    val containerColor = if (message.isOutgoing) {
+        MaterialTheme.colorScheme.primaryContainer
+    } else {
+        MaterialTheme.colorScheme.secondaryContainer
+    }
+    val contentColor = if (message.isOutgoing) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSecondaryContainer
+    }
+    val alignment = if (message.isOutgoing) Alignment.CenterEnd else Alignment.CenterStart
+    val shape = if (message.isOutgoing) {
+        RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp, bottomStart = 14.dp, bottomEnd = 4.dp)
+    } else {
+        RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp, bottomStart = 4.dp, bottomEnd = 14.dp)
+    }
+
+    Box(
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = alignment
+    ) {
+        Surface(
+            color = containerColor,
+            contentColor = contentColor,
+            shape = shape,
+            modifier = Modifier.widthIn(max = 310.dp)
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                Text(
+                    text = message.text,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = buildString {
+                        append("id:${message.packetId.take(8)}")
+                        append(" • hop:${message.hopCount}")
+                        append(" • ttl:${message.ttl}")
+                        message.ackHopCount?.let { ackHops ->
+                            append(" • ackHop:$ackHops")
+                        }
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    fontFamily = FontFamily.Monospace
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = formatExactTime(message.createdAtMs),
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    if (message.isOutgoing) {
+                        val isErrorState = message.status == MessageStatus.FAILED ||
+                            message.status == MessageStatus.EXPIRED
+                        Text(
+                            text = statusBadgeLabel(message.status),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isErrorState) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                contentColor
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatExactTime(timestampMs: Long): String {
+    val formatter = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    return formatter.format(Date(timestampMs))
 }

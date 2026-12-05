@@ -4,6 +4,7 @@ import android.content.Context
 import com.google.android.gms.nearby.connection.ConnectionsStatusCodes
 import com.hoplink.domain.identity.NodeIdentityRepository
 import com.hoplink.domain.model.HopLinkConstants
+import com.hoplink.domain.model.PeerNode
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -31,7 +32,7 @@ class ConnectionManager(
     private val identityRepository: NodeIdentityRepository,
     val endpointRegistry: EndpointRegistry,
     val permissionManager: PermissionManager
-) {
+) : MeshTransportPort {
 
     private val lock = Any()
 
@@ -50,7 +51,10 @@ class ConnectionManager(
     val uiState: StateFlow<ConnectionUiState> = _uiState.asStateFlow()
 
     private val _incomingBytes = MutableSharedFlow<IncomingBytes>(extraBufferCapacity = 64)
-    val incomingBytes: SharedFlow<IncomingBytes> = _incomingBytes.asSharedFlow()
+    override val incomingBytes: SharedFlow<IncomingBytes> = _incomingBytes.asSharedFlow()
+
+    private val _peerConnectedEvents = MutableSharedFlow<PeerNode>(extraBufferCapacity = 32)
+    override val peerConnectedEvents: SharedFlow<PeerNode> = _peerConnectedEvents.asSharedFlow()
 
     private val transportListener = object : NearbyConnectionsTransport.Listener {
         override fun onAdvertisingStarted() {
@@ -413,16 +417,20 @@ class ConnectionManager(
         }
     }
 
+    override fun connectedNodeIds(): Set<String> = endpointRegistry.connectedNodeIds()
+
+    override fun getPeer(nodeId: String): PeerNode? = endpointRegistry.getPeer(nodeId)
+
     /**
      * Raw application byte transmission hook for Phase 4+ (`MessageRouter` + `PacketSerializer`).
      *
      * Resolves persistent [targetNodeId] to Nearby's active `endpointId` via [EndpointRegistry]
      * and wraps [bytes] in a [TransportFrameCodec.FRAME_APP_DATA] frame.
      */
-    fun sendBytes(
+    override fun sendBytes(
         targetNodeId: String,
         bytes: ByteArray,
-        onResult: ((Boolean) -> Unit)? = null
+        onResult: ((Boolean) -> Unit)?
     ): Boolean {
         val endpointId = endpointRegistry.getEndpointId(targetNodeId)
         if (endpointId == null) {
@@ -478,12 +486,13 @@ class ConnectionManager(
             return
         }
 
+        val boundPeer: PeerNode
         val bufferedFrames: List<ByteArray>
         synchronized(lock) {
             awaitingHelloEndpoints.remove(endpointId)
             discoveredByEndpoint.remove(endpointId)
 
-            endpointRegistry.bind(
+            boundPeer = endpointRegistry.bind(
                 endpointId = endpointId,
                 nodeId = hello.nodeId,
                 displayName = hello.displayName,
@@ -494,6 +503,8 @@ class ConnectionManager(
             refreshStatusMessageLocked()
             publishStateLocked()
         }
+
+        _peerConnectedEvents.tryEmit(boundPeer)
 
         for (payload in bufferedFrames) {
             _incomingBytes.tryEmit(IncomingBytes(fromNodeId = hello.nodeId, bytes = payload))

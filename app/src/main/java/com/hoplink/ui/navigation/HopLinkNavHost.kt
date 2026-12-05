@@ -8,7 +8,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -16,6 +18,9 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.hoplink.domain.messaging.ConversationSummary
+import com.hoplink.domain.messaging.MessageRepository
+import com.hoplink.domain.messaging.RoutingDiagnosticEvent
 import com.hoplink.domain.model.NodeIdentity
 import com.hoplink.network.ConnectionUiState
 import com.hoplink.network.PermissionManager
@@ -31,6 +36,9 @@ import com.hoplink.ui.screens.SettingsScreen
 fun HopLinkNavHost(
     identity: NodeIdentity,
     connectionUiState: ConnectionUiState,
+    conversations: List<ConversationSummary>,
+    recentDiagnostics: List<RoutingDiagnosticEvent>,
+    messageRepository: MessageRepository,
     permissionManager: PermissionManager,
     onCompleteOnboarding: (String) -> Unit,
     onUpdateDisplayName: (String) -> Unit,
@@ -41,7 +49,8 @@ fun HopLinkNavHost(
     onAcceptConnection: (String) -> Unit,
     onRejectConnection: (String) -> Unit,
     onDisconnectPeer: (String) -> Unit,
-    onDismissError: () -> Unit
+    onDismissError: () -> Unit,
+    onSendMessage: (String, String) -> Unit
 ) {
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
@@ -54,7 +63,6 @@ fun HopLinkNavHost(
         HopLinkRoutes.ONBOARDING
     }
 
-    // Surface connection approval dialog regardless of current screen tab
     connectionUiState.pendingApprovals.firstOrNull()?.let { pending ->
         ConnectionApprovalDialog(
             approval = pending,
@@ -107,6 +115,11 @@ fun HopLinkNavHost(
             composable(HopLinkRoutes.HOME) {
                 HomeScreen(
                     identity = identity,
+                    conversations = conversations,
+                    connectedPeers = connectionUiState.connectedPeers,
+                    onOpenChat = { peerNodeId ->
+                        navController.navigate(HopLinkRoutes.chatRoute(peerNodeId))
+                    },
                     onOpenNearby = {
                         navController.navigate(HopLinkRoutes.NEARBY) {
                             popUpTo(navController.graph.findStartDestination().id) {
@@ -139,7 +152,8 @@ fun HopLinkNavHost(
                 ConnectionStatusScreen(
                     identity = identity,
                     uiState = connectionUiState,
-                    permissionManager = permissionManager
+                    permissionManager = permissionManager,
+                    recentDiagnostics = recentDiagnostics
                 )
             }
 
@@ -155,8 +169,24 @@ fun HopLinkNavHost(
                 arguments = listOf(navArgument("peerNodeId") { type = NavType.StringType })
             ) { backStackEntry ->
                 val peerNodeId = backStackEntry.arguments?.getString("peerNodeId").orEmpty()
+                val messagesFlow = remember(peerNodeId, messageRepository) {
+                    messageRepository.observeMessages(peerNodeId)
+                }
+                val messages by messagesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+
+                val connectedPeer = connectionUiState.connectedPeers.find { it.nodeId == peerNodeId }
+                val disconnectedPeer = connectionUiState.disconnectedPeers.find { it.nodeId == peerNodeId }
+                val resolvedName = connectedPeer?.displayName
+                    ?: disconnectedPeer?.displayName
+                    ?: messageRepository.getPeerDisplayName(peerNodeId)
+                    ?: "Peer #${peerNodeId.take(8)}"
+
                 ChatScreen(
                     peerNodeId = peerNodeId,
+                    peerDisplayName = resolvedName,
+                    isPeerDirectlyConnected = connectedPeer != null,
+                    messages = messages,
+                    onSendMessage = { text -> onSendMessage(peerNodeId, text) },
                     onBack = { navController.popBackStack() }
                 )
             }
