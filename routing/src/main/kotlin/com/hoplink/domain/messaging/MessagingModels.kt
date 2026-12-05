@@ -38,6 +38,23 @@ data class ConversationSummary(
 )
 
 /**
+ * Peer discovered across the mesh via direct `HELLO` (`hopCount == 0`, 1 radio link)
+ * or multi-hop `PEER_ANNOUNCE` (`hopCount >= 1`, `hopCount + 1` radio links).
+ */
+data class MeshPeerEntry(
+    val nodeId: String,
+    val displayName: String,
+    val hopCount: Int,
+    val viaPeerNodeId: String,
+    val observedAtMs: Long,
+    val expiresAtMs: Long
+) {
+    /** Total radio links traversed (`hopCount + 1`, e.g. `A -> B -> C -> D` = 2 relays, 3 links). */
+    val linkCount: Int
+        get() = hopCount + 1
+}
+
+/**
  * Redacted diagnostic event for routing visibility during multi-phone tests.
  *
  * Security rule: NEVER include private message text/payloads in [summary].

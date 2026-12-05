@@ -1,6 +1,7 @@
 package com.hoplink
 
 import android.app.Application
+import com.hoplink.data.local.DemoNeighborConfigStore
 import com.hoplink.data.local.NodeIdentityStore
 import com.hoplink.domain.identity.NodeIdentityRepository
 import com.hoplink.domain.messaging.InMemoryMessageRepository
@@ -24,6 +25,9 @@ class HopLinkApp : Application() {
     lateinit var identityRepository: NodeIdentityRepository
         private set
 
+    lateinit var demoNeighborConfigStore: DemoNeighborConfigStore
+        private set
+
     lateinit var endpointRegistry: EndpointRegistry
         private set
 
@@ -45,6 +49,7 @@ class HopLinkApp : Application() {
     override fun onCreate() {
         super.onCreate()
         identityRepository = NodeIdentityStore(this)
+        demoNeighborConfigStore = DemoNeighborConfigStore(this)
         endpointRegistry = EndpointRegistry()
         permissionManager = PermissionManager(this)
         connectionManager = ConnectionManager(
@@ -55,13 +60,28 @@ class HopLinkApp : Application() {
         )
         messageRepository = InMemoryMessageRepository()
         messageRouter = MessageRouter(
-            localNodeId = identityRepository.identity.value.nodeId
+            localNodeId = identityRepository.identity.value.nodeId,
+            neighborFilter = demoNeighborConfigStore.buildFilter()
         )
         messagingEngine = MeshMessagingEngine(
             scope = appScope,
             router = messageRouter,
             messageRepository = messageRepository,
-            transport = connectionManager
+            transport = connectionManager,
+            localDisplayNameProvider = { identityRepository.identity.value.displayName }
         )
+    }
+
+    fun updateDemoNeighborConfig(
+        enabled: Boolean,
+        allowedIdentifiers: Set<String>,
+        roleHint: String?
+    ) {
+        demoNeighborConfigStore.update(
+            enabled = enabled,
+            allowedIdentifiers = allowedIdentifiers,
+            roleHint = roleHint
+        )
+        messagingEngine.updateNeighborFilter(demoNeighborConfigStore.buildFilter())
     }
 }

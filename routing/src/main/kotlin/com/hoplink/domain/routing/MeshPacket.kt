@@ -11,7 +11,19 @@ enum class PacketType {
     TEXT,
 
     /** End-to-end delivery acknowledgement generated ONLY by the final recipient. */
-    ACK
+    ACK,
+
+    /**
+     * 1-hop relay receipt sent by an intermediate node back to the adjacent sender
+     * when a `TEXT` packet is genuinely forwarded onward toward another hop.
+     */
+    RELAYED,
+
+    /**
+     * Lightweight TTL-bounded, deduplicated presence announcement (`recipientNodeId = "*"`)
+     * allowing nodes to discover multi-hop peers (e.g. `D → C → B → A`) without internet.
+     */
+    PEER_ANNOUNCE
 }
 
 /**

@@ -5,13 +5,22 @@ import com.hoplink.domain.model.MessageStatus
 /**
  * Instruction from [MessageRouter] telling the network transport layer to send [packet]
  * to a specific directly connected peer (`targetPeerNodeId`).
- *
- * The transport layer (Phase 3/4) maps `targetPeerNodeId` to Nearby Connections'
- * temporary `endpointId` via `EndpointRegistry` and sends `PacketSerializer.encode(packet)`.
  */
 data class TransmitCommand(
     val targetPeerNodeId: String,
     val packet: MeshPacket
+)
+
+/**
+ * Snapshot of live multi-hop routing counters for status UI and test verification.
+ */
+data class RoutingMetrics(
+    val relayedCount: Int = 0,
+    val droppedDuplicatesCount: Int = 0,
+    val ttlExhaustedCount: Int = 0,
+    val ackGeneratedCount: Int = 0,
+    val ackReturnedCount: Int = 0,
+    val blockedByFilterCount: Int = 0
 )
 
 /**
@@ -27,7 +36,7 @@ enum class DropReason {
 }
 
 /**
- * Outcome of creating a new outbound user text message on the local node.
+ * Outcome of creating a new outbound packet (`TEXT` or `PEER_ANNOUNCE`) on the local node.
  */
 sealed interface OutboundSendResult {
     data class Dispatched(
@@ -68,12 +77,36 @@ sealed interface RouteDecision {
     ) : RouteDecision
 
     /**
+     * Incoming 1-hop `RELAYED` receipt from the adjacent relay node confirming that our
+     * `TEXT` packet was forwarded onward across the mesh (transitions `SENT_TO_PEER` -> `RELAYED`,
+     * never `DELIVERED`).
+     */
+    data class DeliveredRelayNotice(
+        val noticePacket: MeshPacket,
+        val updatedOutbound: OutboundMessageRecord
+    ) : RouteDecision
+
+    /**
+     * Incoming `PEER_ANNOUNCE` presence packet observed at `receivedPacket.hopCount` relay hops
+     * (and optionally forwarded onward via [forwardCommands] if `ttl > 1`).
+     */
+    data class PeerAnnounced(
+        val receivedPacket: MeshPacket,
+        val forwardCommands: List<TransmitCommand>
+    ) : RouteDecision
+
+    /**
      * Packet is addressed to another node and has been decremented/incremented and
      * scheduled for immediate forwarding to one or more eligible neighbors.
+     *
+     * If this node is the first relay forwarding a `TEXT` packet received directly from
+     * its original sender, [relayNoticeCommand] carries an optional 1-hop `RELAYED` receipt
+     * back to the sender so the sender UI can honestly display `Relayed`.
      */
     data class Forwarded(
         val forwardedPacket: MeshPacket,
-        val commands: List<TransmitCommand>
+        val commands: List<TransmitCommand>,
+        val relayNoticeCommand: TransmitCommand? = null
     ) : RouteDecision
 
     /**

@@ -21,13 +21,29 @@ fun interface NeighborFilter {
 }
 
 /**
- * Per-device neighbor filter allowing communication only with explicitly listed `nodeId`s.
+ * Per-device neighbor filter allowing communication only with explicitly listed `nodeId`s
+ * (or unambiguous `>= 6`-character `nodeId` prefixes entered in Demo Settings).
  */
 class AllowedPeersNeighborFilter(
-    private val allowedPeerNodeIds: Set<String>
+    allowedIdentifiers: Set<String>
 ) : NeighborFilter {
+
+    private val normalizedAllowed: Set<String> = allowedIdentifiers
+        .map { it.trim().removePrefix("#").lowercase() }
+        .filter { it.isNotEmpty() }
+        .toSet()
+
     override fun canCommunicate(localNodeId: String, peerNodeId: String): Boolean {
-        return peerNodeId in allowedPeerNodeIds
+        val candidate = peerNodeId.trim().lowercase()
+        if (candidate.isEmpty()) return false
+        if (candidate in normalizedAllowed) return true
+        return normalizedAllowed.any { token ->
+            token.length >= MIN_PREFIX_MATCH_LENGTH && candidate.startsWith(token)
+        }
+    }
+
+    companion object {
+        const val MIN_PREFIX_MATCH_LENGTH: Int = 6
     }
 }
 

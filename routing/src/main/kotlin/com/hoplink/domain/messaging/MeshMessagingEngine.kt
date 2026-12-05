@@ -4,10 +4,12 @@ import com.hoplink.domain.model.HopLinkConstants
 import com.hoplink.domain.model.MessageStatus
 import com.hoplink.domain.routing.Clock
 import com.hoplink.domain.routing.MessageRouter
+import com.hoplink.domain.routing.NeighborFilter
 import com.hoplink.domain.routing.OutboundSendResult
 import com.hoplink.domain.routing.PacketSerializer
 import com.hoplink.domain.routing.PacketType
 import com.hoplink.domain.routing.RouteDecision
+import com.hoplink.domain.routing.RoutingMetrics
 import com.hoplink.domain.routing.TransmitCommand
 import com.hoplink.network.MeshTransportPort
 import kotlinx.coroutines.CoroutineScope
@@ -19,7 +21,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Coordinates end-to-end mesh messaging between:
+ * Coordinates end-to-end mesh messaging and multi-hop peer discovery between:
  * - [MeshTransportPort] (`ConnectionManager` over Google Nearby Connections `P2P_CLUSTER`)
  * - [MessageRouter] & [PacketSerializer] (multi-hop routing, dedup, store-and-forward, ACKs)
  * - [MessageRepository] (conversations, chat bubbles, honest delivery state machine)
@@ -33,16 +35,25 @@ class MeshMessagingEngine(
     val router: MessageRouter,
     val messageRepository: MessageRepository,
     private val transport: MeshTransportPort,
+    private val localDisplayNameProvider: () -> String = { router.localNodeId.take(8) },
     private val clock: Clock = Clock.SYSTEM,
     enableBackgroundMaintenance: Boolean = true,
+    private val autoAnnounceOnPeerConnect: Boolean = true,
     private val maintenanceIntervalMs: Long = 5_000L
 ) {
 
-    private val diagnosticsLock = Any()
+    private val stateLock = Any()
     private val diagnosticsDeque = ArrayDeque<RoutingDiagnosticEvent>()
+    private val meshPeersMap = LinkedHashMap<String, MeshPeerEntry>()
 
     private val _recentDiagnostics = MutableStateFlow<List<RoutingDiagnosticEvent>>(emptyList())
     val recentDiagnostics: StateFlow<List<RoutingDiagnosticEvent>> = _recentDiagnostics.asStateFlow()
+
+    private val _meshPeers = MutableStateFlow<List<MeshPeerEntry>>(emptyList())
+    val meshPeers: StateFlow<List<MeshPeerEntry>> = _meshPeers.asStateFlow()
+
+    private val _routingMetrics = MutableStateFlow(router.metrics())
+    val routingMetrics: StateFlow<RoutingMetrics> = _routingMetrics.asStateFlow()
 
     init {
         // 1. Incoming raw wire packets from verified peers
@@ -52,14 +63,30 @@ class MeshMessagingEngine(
             }
         }
 
-        // 2. Store-and-forward flush whenever a peer completes STATUS_OK + HELLO handshake
+        // 2. Store-and-forward flush + presence announcement when a peer connects
         scope.launch {
             transport.peerConnectedEvents.collect { peer ->
                 messageRepository.upsertPeerDisplayName(peer.nodeId, peer.displayName)
+
+                if (router.neighborFilter.canCommunicate(router.localNodeId, peer.nodeId)) {
+                    val now = clock.nowMs()
+                    recordMeshPeer(
+                        MeshPeerEntry(
+                            nodeId = peer.nodeId,
+                            displayName = peer.displayName,
+                            hopCount = 0,
+                            viaPeerNodeId = peer.nodeId,
+                            observedAtMs = now,
+                            expiresAtMs = now + HopLinkConstants.DEFAULT_ANNOUNCE_EXPIRY_MS
+                        )
+                    )
+                }
+
                 val flushCommands = router.onPeerConnected(
                     peerNodeId = peer.nodeId,
                     connectedPeerNodeIds = transport.connectedNodeIds()
                 )
+                refreshMetrics()
                 if (flushCommands.isNotEmpty()) {
                     recordDiagnostic(
                         packetId = null,
@@ -70,6 +97,12 @@ class MeshMessagingEngine(
                         summary = "Flushing ${flushCommands.size} queued packet(s) to #${peer.nodeId.take(8)}"
                     )
                     dispatchCommands(flushCommands)
+                }
+
+                if (autoAnnounceOnPeerConnect &&
+                    router.neighborFilter.canCommunicate(router.localNodeId, peer.nodeId)
+                ) {
+                    announcePresence()
                 }
             }
         }
@@ -86,14 +119,65 @@ class MeshMessagingEngine(
     }
 
     /**
+     * Broadcasts a TTL-bounded, deduplicated `PEER_ANNOUNCE` packet so multi-hop peers
+     * (e.g. Phone A across `D -> C -> B -> A`) discover this phone's `nodeId` and hop count.
+     */
+    fun announcePresence(
+        displayName: String = localDisplayNameProvider(),
+        ttl: Int = HopLinkConstants.DEFAULT_TTL
+    ): OutboundSendResult {
+        val result = router.createPeerAnnounce(
+            displayName = displayName,
+            connectedPeerNodeIds = transport.connectedNodeIds(),
+            ttl = ttl
+        )
+        refreshMetrics()
+        if (result is OutboundSendResult.Dispatched) {
+            dispatchCommands(result.commands)
+        }
+        return result
+    }
+
+    /**
+     * Updates the active [NeighborFilter] (used by 4-Phone Demo Neighbor Restriction Mode
+     * in Settings) and prunes any cached peer routes through disallowed direct links.
+     */
+    fun updateNeighborFilter(newFilter: NeighborFilter) {
+        router.neighborFilter = newFilter
+        synchronized(stateLock) {
+            val iterator = meshPeersMap.entries.iterator()
+            while (iterator.hasNext()) {
+                val item = iterator.next()
+                if (!newFilter.canCommunicate(router.localNodeId, item.value.viaPeerNodeId)) {
+                    iterator.remove()
+                }
+            }
+            publishMeshPeersLocked()
+        }
+        recordDiagnostic(
+            packetId = null,
+            packetType = null,
+            ttl = null,
+            hopCount = null,
+            peerNodeId = null,
+            summary = if (newFilter === NeighborFilter.ALLOW_ALL) {
+                "Demo Neighbor Filter disabled (ALLOW_ALL)"
+            } else {
+                "Demo Neighbor Filter updated (restricting allowed relay neighbors)"
+            }
+        )
+    }
+
+    /**
+     * Returns `true` if [peerNodeId] is currently directly connected AND allowed by [NeighborFilter].
+     */
+    fun isDirectLinkAllowedAndConnected(peerNodeId: String): Boolean {
+        return peerNodeId in transport.connectedNodeIds() &&
+            router.neighborFilter.canCommunicate(router.localNodeId, peerNodeId)
+    }
+
+    /**
      * Creates and sends an ordinary text message to [recipientNodeId].
-     *
-     * Status honesty:
-     * - Immediately persisted in [MessageRepository] as [MessageStatus.SENDING].
-     * - Transitions to [MessageStatus.SENT_TO_PEER] ONLY inside the `sendBytes` callback
-     *   when `ConnectionManager` confirms radio payload transmission succeeded.
-     * - Transitions to [MessageStatus.DELIVERED] ONLY when a genuine `ACK` packet from
-     *   [recipientNodeId] returns and passes `MessageRouter` verification.
      */
     fun sendMessage(
         recipientNodeId: String,
@@ -110,6 +194,7 @@ class MeshMessagingEngine(
             connectedPeerNodeIds = transport.connectedNodeIds(),
             ttl = ttl
         )
+        refreshMetrics()
 
         when (result) {
             is OutboundSendResult.Invalid -> {
@@ -146,13 +231,12 @@ class MeshMessagingEngine(
                     ttl = pkt.ttl,
                     hopCount = pkt.hopCount,
                     peerNodeId = recipientNodeId,
-                    summary = "Queued offline TEXT pkt=${pkt.packetId.take(8)} (SENDING, awaiting peer)"
+                    summary = "Queued offline TEXT pkt=${pkt.packetId.take(8)} (SENDING, awaiting allowed peer)"
                 )
             }
 
             is OutboundSendResult.Dispatched -> {
                 val pkt = result.packet
-                // Always start in SENDING until transport.sendBytes confirms success!
                 messageRepository.saveOutgoingMessage(
                     ChatMessage(
                         packetId = pkt.packetId,
@@ -179,7 +263,11 @@ class MeshMessagingEngine(
      * Runs one retry & expiry sweep synchronously (used by background timer and unit tests).
      */
     fun runMaintenanceTick() {
+        val now = clock.nowMs()
+        pruneExpiredMeshPeers(now)
+
         val sweep = router.processRetriesAndExpiry(transport.connectedNodeIds())
+        refreshMetrics()
 
         for (expired in sweep.newlyExpiredMessages) {
             messageRepository.updateStatus(expired.packet.packetId, MessageStatus.EXPIRED)
@@ -220,6 +308,7 @@ class MeshMessagingEngine(
             rawBytes = rawBytes,
             connectedPeerNodeIds = transport.connectedNodeIds()
         )
+        refreshMetrics()
 
         when (decision) {
             is RouteDecision.DeliveredText -> {
@@ -278,6 +367,47 @@ class MeshMessagingEngine(
                 )
             }
 
+            is RouteDecision.DeliveredRelayNotice -> {
+                val notice = decision.noticePacket
+                val originalId = decision.updatedOutbound.packet.packetId
+                messageRepository.promoteToRelayed(originalId)
+                recordDiagnostic(
+                    packetId = notice.packetId,
+                    packetType = PacketType.RELAYED,
+                    ttl = notice.ttl,
+                    hopCount = notice.hopCount,
+                    peerNodeId = notice.senderNodeId,
+                    summary = "Relay receipt for=${originalId.take(8)} from #${notice.senderNodeId.take(8)} -> RELAYED"
+                )
+            }
+
+            is RouteDecision.PeerAnnounced -> {
+                val pkt = decision.receivedPacket
+                val announcedName = pkt.payload.trim()
+                messageRepository.upsertPeerDisplayName(pkt.senderNodeId, announcedName)
+                recordMeshPeer(
+                    MeshPeerEntry(
+                        nodeId = pkt.senderNodeId,
+                        displayName = announcedName,
+                        hopCount = pkt.hopCount,
+                        viaPeerNodeId = fromNodeId,
+                        observedAtMs = clock.nowMs(),
+                        expiresAtMs = pkt.expiresAtMs
+                    )
+                )
+                recordDiagnostic(
+                    packetId = pkt.packetId,
+                    packetType = PacketType.PEER_ANNOUNCE,
+                    ttl = pkt.ttl,
+                    hopCount = pkt.hopCount,
+                    peerNodeId = pkt.senderNodeId,
+                    summary = "Peer announce #${pkt.senderNodeId.take(8)} ($announcedName) at hop=${pkt.hopCount}, ttl=${pkt.ttl}"
+                )
+                if (decision.forwardCommands.isNotEmpty()) {
+                    dispatchCommands(decision.forwardCommands)
+                }
+            }
+
             is RouteDecision.Forwarded -> {
                 val fwd = decision.forwardedPacket
                 recordDiagnostic(
@@ -289,6 +419,9 @@ class MeshMessagingEngine(
                     summary = "Relaying ${fwd.type} pkt=${fwd.packetId.take(8)} -> ${decision.commands.size} peer(s) (hop=${fwd.hopCount}, ttl=${fwd.ttl})"
                 )
                 dispatchCommands(decision.commands)
+                decision.relayNoticeCommand?.let { noticeCmd ->
+                    dispatchCommands(listOf(noticeCmd))
+                }
             }
 
             is RouteDecision.StoredForLaterForwarding -> {
@@ -349,14 +482,16 @@ class MeshMessagingEngine(
                         if (isOwnText) {
                             messageRepository.promoteToSentToPeer(pkt.packetId)
                         }
-                        recordDiagnostic(
-                            packetId = pkt.packetId,
-                            packetType = pkt.type,
-                            ttl = pkt.ttl,
-                            hopCount = pkt.hopCount,
-                            peerNodeId = command.targetPeerNodeId,
-                            summary = "Sent ${pkt.type} pkt=${pkt.packetId.take(8)} to #${command.targetPeerNodeId.take(8)} (hop=${pkt.hopCount}, ttl=${pkt.ttl})"
-                        )
+                        if (pkt.type != PacketType.RELAYED) {
+                            recordDiagnostic(
+                                packetId = pkt.packetId,
+                                packetType = pkt.type,
+                                ttl = pkt.ttl,
+                                hopCount = pkt.hopCount,
+                                peerNodeId = command.targetPeerNodeId,
+                                summary = "Sent ${pkt.type} pkt=${pkt.packetId.take(8)} to #${command.targetPeerNodeId.take(8)} (hop=${pkt.hopCount}, ttl=${pkt.ttl})"
+                            )
+                        }
                     } else {
                         if (isOwnText) {
                             val updated = router.onTransmissionFailed(
@@ -366,7 +501,7 @@ class MeshMessagingEngine(
                             if (updated?.status == MessageStatus.FAILED) {
                                 messageRepository.updateStatus(pkt.packetId, MessageStatus.FAILED)
                             }
-                        } else {
+                        } else if (pkt.type != PacketType.RELAYED) {
                             router.forwardingQueueStore.removeSentToPeer(
                                 pkt.packetId,
                                 command.targetPeerNodeId
@@ -386,6 +521,47 @@ class MeshMessagingEngine(
         }
     }
 
+    private fun recordMeshPeer(candidate: MeshPeerEntry) {
+        if (candidate.nodeId == router.localNodeId) return
+        synchronized(stateLock) {
+            val existing = meshPeersMap[candidate.nodeId]
+            val shouldReplace = existing == null ||
+                clock.nowMs() >= existing.expiresAtMs ||
+                candidate.hopCount <= existing.hopCount ||
+                candidate.observedAtMs - existing.observedAtMs >= 10_000L
+            if (shouldReplace) {
+                meshPeersMap[candidate.nodeId] = candidate
+                publishMeshPeersLocked()
+            }
+        }
+    }
+
+    private fun pruneExpiredMeshPeers(nowMs: Long) {
+        synchronized(stateLock) {
+            var removedAny = false
+            val iterator = meshPeersMap.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (nowMs >= entry.value.expiresAtMs) {
+                    iterator.remove()
+                    removedAny = true
+                }
+            }
+            if (removedAny) {
+                publishMeshPeersLocked()
+            }
+        }
+    }
+
+    private fun publishMeshPeersLocked() {
+        _meshPeers.value = meshPeersMap.values
+            .sortedWith(compareBy<MeshPeerEntry> { it.hopCount }.thenBy { it.displayName })
+    }
+
+    private fun refreshMetrics() {
+        _routingMetrics.value = router.metrics()
+    }
+
     private fun recordDiagnostic(
         packetId: String?,
         packetType: PacketType?,
@@ -403,7 +579,7 @@ class MeshMessagingEngine(
             peerNodeId = peerNodeId,
             summary = summary
         )
-        synchronized(diagnosticsLock) {
+        synchronized(stateLock) {
             if (diagnosticsDeque.size >= MAX_DIAGNOSTIC_EVENTS) {
                 diagnosticsDeque.removeFirst()
             }
@@ -413,6 +589,6 @@ class MeshMessagingEngine(
     }
 
     companion object {
-        private const val MAX_DIAGNOSTIC_EVENTS = 60
+        private const val MAX_DIAGNOSTIC_EVENTS = 80
     }
 }

@@ -8,7 +8,7 @@ import kotlinx.coroutines.flow.StateFlow
  * Repository contract for conversations, chat messages, delivery status transitions,
  * and peer display names.
  *
- * Phase 4 provides [InMemoryMessageRepository]; Phase 6 swaps in a Room-backed
+ * Phase 4–5 uses [InMemoryMessageRepository]; Phase 6 swaps in a Room-backed
  * implementation without changing `HomeScreen`, `ChatScreen`, or [MeshMessagingEngine].
  */
 interface MessageRepository {
@@ -36,6 +36,13 @@ interface MessageRepository {
      * [MessageStatus.RELAYED] or [MessageStatus.DELIVERED].
      */
     fun promoteToSentToPeer(packetId: String): ChatMessage?
+
+    /**
+     * Promotes an outgoing message from [MessageStatus.SENDING] or [MessageStatus.SENT_TO_PEER]
+     * to [MessageStatus.RELAYED] when an adjacent relay confirms forwarding, without ever
+     * downgrading [MessageStatus.DELIVERED].
+     */
+    fun promoteToRelayed(packetId: String): ChatMessage?
 
     /**
      * Marks an outgoing message [MessageStatus.DELIVERED] ONLY after a genuine

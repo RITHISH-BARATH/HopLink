@@ -10,6 +10,12 @@ package com.hoplink.domain.model
 object HopLinkConstants {
     const val SERVICE_ID: String = "com.hoplink"
 
+    /** Sentinel `recipientNodeId` allowed ONLY on TTL-bounded `PEER_ANNOUNCE` packets. */
+    const val BROADCAST_NODE_ID: String = "*"
+
+    /** Maximum UTF-8 character length for a peer display name. */
+    const val MAX_DISPLAY_NAME_LENGTH: Int = 32
+
     /** Default maximum radio links (hops) a packet may traverse before being dropped. */
     const val DEFAULT_TTL: Int = 5
 
@@ -27,6 +33,9 @@ object HopLinkConstants {
 
     /** Default lifetime (24 hours) before an undelivered packet expires. */
     const val DEFAULT_EXPIRY_MS: Long = 24L * 60L * 60L * 1000L
+
+    /** Default lifetime (15 minutes) for a multi-hop `PEER_ANNOUNCE` presence packet. */
+    const val DEFAULT_ANNOUNCE_EXPIRY_MS: Long = 15L * 60L * 1000L
 
     /** Maximum allowed packet lifetime (7 days) to reject absurd expiry timestamps. */
     const val MAX_EXPIRY_WINDOW_MS: Long = 7L * 24L * 60L * 60L * 1000L

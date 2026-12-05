@@ -5,19 +5,6 @@ import com.hoplink.domain.model.MessageStatus
 
 /**
  * UI- and transport-independent multi-hop mesh routing engine for HopLink.
- *
- * Responsibilities:
- * - Creates validated `TEXT` packets with unique `packetId`s.
- * - Validates all incoming packets (size, fields, timestamps, clock skew, expiry, TTL).
- * - Deduplicates packets via [SeenPacketStore] and prevents loops (never forwards back
- *   to the incoming peer, original sender, or previous hop).
- * - Delivers local `TEXT` messages and automatically generates genuine end-to-end `ACK`
- *   packets ONLY when `recipientNodeId == localNodeId`.
- * - Verifies incoming `ACK` packets against [OutboundMessageStore] before marking a
- *   message [MessageStatus.DELIVERED].
- * - Decrements `ttl` and increments `hopCount` on every intermediate relay hop.
- * - Supports store-and-forward via [ForwardingQueueStore] and [OutboundMessageStore]
- *   when peers connect later, plus deterministic retry and expiry sweeps.
  */
 class MessageRouter(
     val localNodeId: String,
@@ -38,6 +25,23 @@ class MessageRouter(
             "defaultTtl must be in 1..${HopLinkConstants.MAX_TTL}"
         }
     }
+
+    private var relayedCount = 0
+    private var droppedDuplicatesCount = 0
+    private var ttlExhaustedCount = 0
+    private var ackGeneratedCount = 0
+    private var ackReturnedCount = 0
+    private var blockedByFilterCount = 0
+
+    @Synchronized
+    fun metrics(): RoutingMetrics = RoutingMetrics(
+        relayedCount = relayedCount,
+        droppedDuplicatesCount = droppedDuplicatesCount,
+        ttlExhaustedCount = ttlExhaustedCount,
+        ackGeneratedCount = ackGeneratedCount,
+        ackReturnedCount = ackReturnedCount,
+        blockedByFilterCount = blockedByFilterCount
+    )
 
     /**
      * Originates an ordinary user text message from [localNodeId] to [recipientNodeId].
@@ -72,7 +76,6 @@ class MessageRouter(
             return OutboundSendResult.Invalid(validation.reason)
         }
 
-        // Record our own packetId as seen so echoed copies are dropped immediately.
         seenPacketStore.markSeen(packet.packetId, packet.expiresAtMs)
 
         val initialRecord = OutboundMessageRecord(
@@ -104,8 +107,6 @@ class MessageRouter(
         val updated = outboundMessageStore.markTransmitted(packet.packetId, targetPeers, now)
         val status = updated?.status ?: MessageStatus.SENT_TO_PEER
 
-        // If we could not hand directly to the final recipient, also keep in forwarding queue
-        // so any newly connecting neighbor before ACK/expiry can relay it too.
         if (recipientNodeId !in targetPeers) {
             forwardingQueueStore.upsert(
                 QueuedRelayEntry(
@@ -126,6 +127,68 @@ class MessageRouter(
     }
 
     /**
+     * Originates a TTL-bounded, deduplicated [PacketType.PEER_ANNOUNCE] packet so peers
+     * multiple hops away learn this node's `nodeId`, `displayName`, and hop distance.
+     */
+    @Synchronized
+    fun createPeerAnnounce(
+        displayName: String,
+        connectedPeerNodeIds: Set<String>,
+        ttl: Int = defaultTtl,
+        expiryWindowMs: Long = HopLinkConstants.DEFAULT_ANNOUNCE_EXPIRY_MS
+    ): OutboundSendResult {
+        val now = clock.nowMs()
+        val sanitizedName = displayName
+            .filter { ch -> ch >= ' ' && ch != '\u007f' }
+            .trim()
+            .take(HopLinkConstants.MAX_DISPLAY_NAME_LENGTH)
+            .ifEmpty { localNodeId.take(8) }
+
+        val packet = MeshPacket(
+            packetId = packetIdGenerator.nextId(),
+            type = PacketType.PEER_ANNOUNCE,
+            senderNodeId = localNodeId,
+            recipientNodeId = HopLinkConstants.BROADCAST_NODE_ID,
+            payload = sanitizedName,
+            ackForPacketId = null,
+            createdAtMs = now,
+            expiresAtMs = now + expiryWindowMs,
+            ttl = ttl,
+            hopCount = 0,
+            lastHopNodeId = localNodeId
+        )
+
+        val validation = PacketValidator.validate(packet, now)
+        if (validation is PacketValidationResult.Invalid) {
+            return OutboundSendResult.Invalid(validation.reason)
+        }
+
+        seenPacketStore.markSeen(packet.packetId, packet.expiresAtMs)
+
+        val targetPeers = MessageForwarder.selectTargetPeers(
+            localNodeId = localNodeId,
+            packet = packet,
+            connectedPeerNodeIds = connectedPeerNodeIds,
+            excludedNodeIds = setOf(localNodeId),
+            neighborFilter = neighborFilter
+        )
+
+        if (targetPeers.isEmpty()) {
+            return OutboundSendResult.QueuedOffline(
+                packet = packet,
+                status = MessageStatus.SENDING
+            )
+        }
+
+        val commands = targetPeers.map { peerId -> TransmitCommand(peerId, packet) }
+        return OutboundSendResult.Dispatched(
+            packet = packet,
+            status = MessageStatus.SENT_TO_PEER,
+            commands = commands
+        )
+    }
+
+    /**
      * Entry point for raw UTF-8 JSON bytes received from Nearby Connections `Payload.BYTES`.
      */
     @Synchronized
@@ -136,7 +199,12 @@ class MessageRouter(
     ): RouteDecision {
         val now = clock.nowMs()
         return when (val decoded = PacketSerializer.decodeAndValidate(rawBytes, now)) {
-            is PacketDecodeResult.Failure -> RouteDecision.DroppedInvalid(decoded.reason)
+            is PacketDecodeResult.Failure -> {
+                if (decoded.reason == ValidationFailure.TTL_EXHAUSTED) {
+                    ttlExhaustedCount++
+                }
+                RouteDecision.DroppedInvalid(decoded.reason)
+            }
             is PacketDecodeResult.Success -> onPacketReceived(
                 fromPeerNodeId = fromPeerNodeId,
                 packet = decoded.packet,
@@ -160,11 +228,15 @@ class MessageRouter(
             return RouteDecision.Dropped(packet.packetId, DropReason.INVALID_SOURCE_PEER)
         }
         if (!neighborFilter.canCommunicate(localNodeId, fromPeerNodeId)) {
+            blockedByFilterCount++
             return RouteDecision.Dropped(packet.packetId, DropReason.BLOCKED_BY_NEIGHBOR_FILTER)
         }
 
         val validation = PacketValidator.validate(packet, now)
         if (validation is PacketValidationResult.Invalid) {
+            if (validation.reason == ValidationFailure.TTL_EXHAUSTED) {
+                ttlExhaustedCount++
+            }
             return RouteDecision.DroppedInvalid(validation.reason, packetId = packet.packetId)
         }
 
@@ -173,11 +245,15 @@ class MessageRouter(
         }
 
         if (seenPacketStore.hasSeen(packet.packetId, now)) {
+            droppedDuplicatesCount++
             return RouteDecision.Dropped(packet.packetId, DropReason.DUPLICATE)
         }
 
-        // If an ACK transits or arrives for an earlier TEXT packet, that TEXT packet no longer
-        // needs to sit in any store-and-forward queue on this node.
+        // Case 0: Multi-hop PEER_ANNOUNCE discovery packet
+        if (packet.type == PacketType.PEER_ANNOUNCE) {
+            return handlePeerAnnounce(fromPeerNodeId, packet, connectedPeerNodeIds, now)
+        }
+
         if (packet.type == PacketType.ACK && packet.ackForPacketId != null) {
             forwardingQueueStore.remove(packet.ackForPacketId)
         }
@@ -193,13 +269,29 @@ class MessageRouter(
                 PacketType.ACK -> {
                     handleLocalAckDelivery(packet, now)
                 }
+
+                PacketType.RELAYED -> {
+                    handleLocalRelayNotice(fromPeerNodeId, packet)
+                }
+
+                PacketType.PEER_ANNOUNCE -> {
+                    // Unreachable because PEER_ANNOUNCE is handled in Case 0 above.
+                    handlePeerAnnounce(fromPeerNodeId, packet, connectedPeerNodeIds, now)
+                }
             }
+        }
+
+        // 1-hop RELAYED notices must never be forwarded across multiple hops.
+        if (packet.type == PacketType.RELAYED) {
+            ttlExhaustedCount++
+            return RouteDecision.Dropped(packet.packetId, DropReason.TTL_EXHAUSTED)
         }
 
         // Case 2: Addressed to ANOTHER node -> intermediate multi-hop forwarding
         seenPacketStore.markSeen(packet.packetId, packet.expiresAtMs)
 
         if (!MessageForwarder.canForward(packet)) {
+            ttlExhaustedCount++
             return RouteDecision.Dropped(packet.packetId, DropReason.TTL_EXHAUSTED)
         }
 
@@ -242,10 +334,92 @@ class MessageRouter(
             )
         }
 
+        relayedCount++
+
+        // If we are relaying a TEXT packet received directly from its original sender,
+        // prepare a lightweight 1-hop RELAYED receipt back to the sender so its UI can
+        // honestly transition from SENT_TO_PEER -> RELAYED (still awaiting final recipient ACK).
+        val relayNoticeCommand = if (
+            packet.type == PacketType.TEXT &&
+            fromPeerNodeId == packet.senderNodeId &&
+            fromPeerNodeId in connectedPeerNodeIds &&
+            neighborFilter.canCommunicate(localNodeId, fromPeerNodeId)
+        ) {
+            val noticePacket = MeshPacket(
+                packetId = packetIdGenerator.nextId(),
+                type = PacketType.RELAYED,
+                senderNodeId = localNodeId,
+                recipientNodeId = packet.senderNodeId,
+                payload = "",
+                ackForPacketId = packet.packetId,
+                createdAtMs = now,
+                expiresAtMs = minOf(packet.expiresAtMs, now + 60_000L),
+                ttl = 1,
+                hopCount = 0,
+                lastHopNodeId = localNodeId
+            )
+            seenPacketStore.markSeen(noticePacket.packetId, noticePacket.expiresAtMs)
+            TransmitCommand(targetPeerNodeId = fromPeerNodeId, packet = noticePacket)
+        } else {
+            null
+        }
+
         val commands = targetPeers.map { peerId -> TransmitCommand(peerId, forwardedPacket) }
         return RouteDecision.Forwarded(
             forwardedPacket = forwardedPacket,
-            commands = commands
+            commands = commands,
+            relayNoticeCommand = relayNoticeCommand
+        )
+    }
+
+    private fun handlePeerAnnounce(
+        fromPeerNodeId: String,
+        packet: MeshPacket,
+        connectedPeerNodeIds: Set<String>,
+        nowMs: Long
+    ): RouteDecision.PeerAnnounced {
+        seenPacketStore.markSeen(packet.packetId, packet.expiresAtMs)
+
+        if (!MessageForwarder.canForward(packet)) {
+            return RouteDecision.PeerAnnounced(
+                receivedPacket = packet,
+                forwardCommands = emptyList()
+            )
+        }
+
+        val forwarded = MessageForwarder.prepareForwardedPacket(packet, localNodeId)
+        val excludedPeers = setOf(
+            localNodeId,
+            fromPeerNodeId,
+            packet.senderNodeId,
+            packet.lastHopNodeId
+        )
+        val targetPeers = MessageForwarder.selectTargetPeers(
+            localNodeId = localNodeId,
+            packet = forwarded,
+            connectedPeerNodeIds = connectedPeerNodeIds,
+            excludedNodeIds = excludedPeers,
+            neighborFilter = neighborFilter
+        )
+
+        // Cache active announce in store-and-forward so late-joining neighbors learn mesh peers too.
+        forwardingQueueStore.upsert(
+            QueuedRelayEntry(
+                packet = forwarded,
+                excludedNodeIds = excludedPeers,
+                sentToNodeIds = targetPeers,
+                queuedAtMs = nowMs
+            )
+        )
+
+        if (targetPeers.isNotEmpty()) {
+            relayedCount++
+        }
+
+        val forwardCommands = targetPeers.map { peerId -> TransmitCommand(peerId, forwarded) }
+        return RouteDecision.PeerAnnounced(
+            receivedPacket = packet,
+            forwardCommands = forwardCommands
         )
     }
 
@@ -267,10 +441,9 @@ class MessageRouter(
             hopCount = 0,
             lastHopNodeId = localNodeId
         )
+        ackGeneratedCount++
         seenPacketStore.markSeen(ackPacket.packetId, ackPacket.expiresAtMs)
 
-        // Note: `fromPeerNodeId` is intentionally NOT excluded here because the brand-new
-        // ACK packet needs to travel back along the reverse path toward `incomingText.senderNodeId`.
         val ackTargets = MessageForwarder.selectTargetPeers(
             localNodeId = localNodeId,
             packet = ackPacket,
@@ -317,6 +490,7 @@ class MessageRouter(
             reason = DropReason.UNMATCHED_OR_SPOOFED_ACK
         )
 
+        ackReturnedCount++
         seenPacketStore.markSeen(ackPacket.packetId, ackPacket.expiresAtMs)
         forwardingQueueStore.remove(originalPacketId)
 
@@ -326,12 +500,39 @@ class MessageRouter(
         )
     }
 
+    private fun handleLocalRelayNotice(
+        fromPeerNodeId: String,
+        noticePacket: MeshPacket
+    ): RouteDecision {
+        val originalPacketId = noticePacket.ackForPacketId
+            ?: return RouteDecision.DroppedInvalid(
+                ValidationFailure.MISSING_ACK_REFERENCE,
+                packetId = noticePacket.packetId
+            )
+
+        if (fromPeerNodeId != noticePacket.senderNodeId) {
+            return RouteDecision.Dropped(
+                packetId = noticePacket.packetId,
+                reason = DropReason.UNMATCHED_OR_SPOOFED_ACK
+            )
+        }
+
+        val existing = outboundMessageStore.get(originalPacketId)
+            ?: return RouteDecision.Dropped(
+                packetId = noticePacket.packetId,
+                reason = DropReason.UNMATCHED_OR_SPOOFED_ACK
+            )
+
+        seenPacketStore.markSeen(noticePacket.packetId, noticePacket.expiresAtMs)
+        val updated = outboundMessageStore.markRelayed(originalPacketId) ?: existing
+        return RouteDecision.DeliveredRelayNotice(
+            noticePacket = noticePacket,
+            updatedOutbound = updated
+        )
+    }
+
     /**
      * Store-and-forward trigger called whenever a peer finishes connecting and authenticating.
-     *
-     * Flushes:
-     * 1. Any locally originated messages still waiting in [MessageStatus.SENDING].
-     * 2. Any buffered relay or ACK packets in [ForwardingQueueStore] not yet sent to [peerNodeId].
      */
     @Synchronized
     fun onPeerConnected(
@@ -380,7 +581,7 @@ class MessageRouter(
             }
         }
 
-        // 2. Flush buffered relay / ACK packets eligible for this newly connected peer
+        // 2. Flush buffered relay / ACK / PEER_ANNOUNCE packets eligible for this newly connected peer
         val pendingRelays = forwardingQueueStore.getPendingForPeer(peerNodeId, now)
         for (entry in pendingRelays) {
             commands[peerNodeId to entry.packet.packetId] =

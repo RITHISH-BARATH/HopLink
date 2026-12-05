@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.hoplink.domain.messaging.ChatMessage
+import com.hoplink.domain.messaging.MeshPeerEntry
 import com.hoplink.domain.model.HopLinkConstants
 import com.hoplink.domain.model.MessageStatus
 import java.text.SimpleDateFormat
@@ -51,6 +52,7 @@ fun ChatScreen(
     peerNodeId: String,
     peerDisplayName: String,
     isPeerDirectlyConnected: Boolean,
+    meshPeerEntry: MeshPeerEntry?,
     messages: List<ChatMessage>,
     onSendMessage: (String) -> Unit,
     onBack: () -> Unit
@@ -60,6 +62,14 @@ fun ChatScreen(
 
     val draftBytes = draftMessage.encodeToByteArray().size
     val exceedsMaxBytes = draftBytes > HopLinkConstants.MAX_PAYLOAD_BYTES
+
+    val routeSubtitle = when {
+        isPeerDirectlyConnected -> "Direct peer (1 link)"
+        meshPeerEntry != null && meshPeerEntry.hopCount >= 1 ->
+            "Multi-hop (${meshPeerEntry.hopCount} relay hop(s) / ${meshPeerEntry.linkCount} links)"
+        else -> "Store & forward / mesh relay"
+    }
+    val isReachableNow = isPeerDirectlyConnected || meshPeerEntry != null
 
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
@@ -74,14 +84,9 @@ fun ChatScreen(
                     Column {
                         Text(peerDisplayName, style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "#${peerNodeId.take(8)} • " +
-                                if (isPeerDirectlyConnected) {
-                                    "Direct peer connected"
-                                } else {
-                                    "Not directly connected (store & forward / mesh)"
-                                },
+                            text = "#${peerNodeId.take(8)} • $routeSubtitle",
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (isPeerDirectlyConnected) {
+                            color = if (isReachableNow) {
                                 MaterialTheme.colorScheme.primary
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
@@ -121,7 +126,7 @@ fun ChatScreen(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Send an offline text message below. Status changes to Delivered ✓ only when a genuine ACK packet returns from this recipient.",
+                        text = "Send an offline text message below. Status updates through Sending → Sent to peer → Relayed → Delivered ✓ (only after a genuine recipient ACK returns).",
                         style = MaterialTheme.typography.bodyMedium,
                         textAlign = TextAlign.Center
                     )

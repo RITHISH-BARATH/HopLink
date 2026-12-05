@@ -75,6 +75,19 @@ class InMemoryMessageRepository : MessageRepository {
         updated
     }
 
+    override fun promoteToRelayed(packetId: String): ChatMessage? = synchronized(lock) {
+        val existing = messagesByPacketId[packetId] ?: return null
+        if (existing.status != MessageStatus.SENDING &&
+            existing.status != MessageStatus.SENT_TO_PEER
+        ) {
+            return existing
+        }
+        val updated = existing.copy(status = MessageStatus.RELAYED)
+        messagesByPacketId[packetId] = updated
+        publishSnapshotsLocked()
+        updated
+    }
+
     override fun markDelivered(
         packetId: String,
         deliveredAtMs: Long,
@@ -98,7 +111,6 @@ class InMemoryMessageRepository : MessageRepository {
         synchronized(lock) {
             val existing = messagesByPacketId[packetId] ?: return null
             if (existing.status == MessageStatus.DELIVERED) {
-                // Never overwrite a genuinely delivered message.
                 return existing
             }
             val updated = existing.copy(status = newStatus)

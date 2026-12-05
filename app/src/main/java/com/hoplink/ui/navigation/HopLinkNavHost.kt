@@ -18,10 +18,14 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.hoplink.data.local.DemoNeighborConfig
 import com.hoplink.domain.messaging.ConversationSummary
+import com.hoplink.domain.messaging.MeshPeerEntry
 import com.hoplink.domain.messaging.MessageRepository
 import com.hoplink.domain.messaging.RoutingDiagnosticEvent
 import com.hoplink.domain.model.NodeIdentity
+import com.hoplink.domain.routing.NeighborFilter
+import com.hoplink.domain.routing.RoutingMetrics
 import com.hoplink.network.ConnectionUiState
 import com.hoplink.network.PermissionManager
 import com.hoplink.ui.components.ConnectionApprovalDialog
@@ -37,11 +41,17 @@ fun HopLinkNavHost(
     identity: NodeIdentity,
     connectionUiState: ConnectionUiState,
     conversations: List<ConversationSummary>,
+    meshPeers: List<MeshPeerEntry>,
+    routingMetrics: RoutingMetrics,
+    demoConfig: DemoNeighborConfig,
+    neighborFilter: NeighborFilter,
     recentDiagnostics: List<RoutingDiagnosticEvent>,
     messageRepository: MessageRepository,
     permissionManager: PermissionManager,
     onCompleteOnboarding: (String) -> Unit,
     onUpdateDisplayName: (String) -> Unit,
+    onUpdateDemoConfig: (Boolean, Set<String>, String?) -> Unit,
+    onAnnouncePresence: () -> Unit,
     onStartRadios: () -> Unit,
     onStopRadios: () -> Unit,
     onRestartDiscovery: () -> Unit,
@@ -117,6 +127,9 @@ fun HopLinkNavHost(
                     identity = identity,
                     conversations = conversations,
                     connectedPeers = connectionUiState.connectedPeers,
+                    meshPeers = meshPeers,
+                    demoConfig = demoConfig,
+                    neighborFilter = neighborFilter,
                     onOpenChat = { peerNodeId ->
                         navController.navigate(HopLinkRoutes.chatRoute(peerNodeId))
                     },
@@ -128,7 +141,8 @@ fun HopLinkNavHost(
                             launchSingleTop = true
                             restoreState = true
                         }
-                    }
+                    },
+                    onAnnouncePresence = onAnnouncePresence
                 )
             }
 
@@ -153,6 +167,8 @@ fun HopLinkNavHost(
                     identity = identity,
                     uiState = connectionUiState,
                     permissionManager = permissionManager,
+                    routingMetrics = routingMetrics,
+                    demoConfig = demoConfig,
                     recentDiagnostics = recentDiagnostics
                 )
             }
@@ -160,7 +176,13 @@ fun HopLinkNavHost(
             composable(HopLinkRoutes.SETTINGS) {
                 SettingsScreen(
                     identity = identity,
-                    onSaveDisplayName = onUpdateDisplayName
+                    demoConfig = demoConfig,
+                    connectedPeers = connectionUiState.connectedPeers,
+                    disconnectedPeers = connectionUiState.disconnectedPeers,
+                    meshPeers = meshPeers,
+                    onSaveDisplayName = onUpdateDisplayName,
+                    onUpdateDemoConfig = onUpdateDemoConfig,
+                    onAnnouncePresence = onAnnouncePresence
                 )
             }
 
@@ -175,8 +197,12 @@ fun HopLinkNavHost(
                 val messages by messagesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
                 val connectedPeer = connectionUiState.connectedPeers.find { it.nodeId == peerNodeId }
+                val isDirectAllowed = connectedPeer != null &&
+                    neighborFilter.canCommunicate(identity.nodeId, peerNodeId)
+                val meshPeerEntry = meshPeers.find { it.nodeId == peerNodeId }
                 val disconnectedPeer = connectionUiState.disconnectedPeers.find { it.nodeId == peerNodeId }
                 val resolvedName = connectedPeer?.displayName
+                    ?: meshPeerEntry?.displayName
                     ?: disconnectedPeer?.displayName
                     ?: messageRepository.getPeerDisplayName(peerNodeId)
                     ?: "Peer #${peerNodeId.take(8)}"
@@ -184,7 +210,8 @@ fun HopLinkNavHost(
                 ChatScreen(
                     peerNodeId = peerNodeId,
                     peerDisplayName = resolvedName,
-                    isPeerDirectlyConnected = connectedPeer != null,
+                    isPeerDirectlyConnected = isDirectAllowed,
+                    meshPeerEntry = meshPeerEntry,
                     messages = messages,
                     onSendMessage = { text -> onSendMessage(peerNodeId, text) },
                     onBack = { navController.popBackStack() }

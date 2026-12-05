@@ -20,6 +20,7 @@ enum class ValidationFailure {
     MISSING_ACK_REFERENCE,
     INVALID_ACK_REFERENCE,
     NON_EMPTY_ACK_PAYLOAD,
+    INVALID_PEER_ANNOUNCE,
     INVALID_TIMESTAMPS,
     FUTURE_TIMESTAMP_SKEW,
     EXPIRY_WINDOW_TOO_LONG,
@@ -43,17 +44,30 @@ object PacketValidator {
         if (!isValidIdentifier(packet.packetId)) {
             return PacketValidationResult.Invalid(ValidationFailure.INVALID_PACKET_ID)
         }
-        if (!isValidIdentifier(packet.senderNodeId)) {
+        if (!isValidIdentifier(packet.senderNodeId) ||
+            packet.senderNodeId == HopLinkConstants.BROADCAST_NODE_ID
+        ) {
             return PacketValidationResult.Invalid(ValidationFailure.INVALID_SENDER_ID)
         }
-        if (!isValidIdentifier(packet.recipientNodeId)) {
-            return PacketValidationResult.Invalid(ValidationFailure.INVALID_RECIPIENT_ID)
-        }
-        if (!isValidIdentifier(packet.lastHopNodeId)) {
+        if (!isValidIdentifier(packet.lastHopNodeId) ||
+            packet.lastHopNodeId == HopLinkConstants.BROADCAST_NODE_ID
+        ) {
             return PacketValidationResult.Invalid(ValidationFailure.INVALID_LAST_HOP_ID)
         }
-        if (packet.senderNodeId == packet.recipientNodeId) {
-            return PacketValidationResult.Invalid(ValidationFailure.SELF_ADDRESSED)
+
+        if (packet.type == PacketType.PEER_ANNOUNCE) {
+            if (packet.recipientNodeId != HopLinkConstants.BROADCAST_NODE_ID) {
+                return PacketValidationResult.Invalid(ValidationFailure.INVALID_RECIPIENT_ID)
+            }
+        } else {
+            if (!isValidIdentifier(packet.recipientNodeId) ||
+                packet.recipientNodeId == HopLinkConstants.BROADCAST_NODE_ID
+            ) {
+                return PacketValidationResult.Invalid(ValidationFailure.INVALID_RECIPIENT_ID)
+            }
+            if (packet.senderNodeId == packet.recipientNodeId) {
+                return PacketValidationResult.Invalid(ValidationFailure.SELF_ADDRESSED)
+            }
         }
 
         // TTL & hop count checks
@@ -96,14 +110,27 @@ object PacketValidator {
                 }
             }
 
-            PacketType.ACK -> {
+            PacketType.ACK, PacketType.RELAYED -> {
                 val ackRef = packet.ackForPacketId
                     ?: return PacketValidationResult.Invalid(ValidationFailure.MISSING_ACK_REFERENCE)
-                if (!isValidIdentifier(ackRef)) {
+                if (!isValidIdentifier(ackRef) || ackRef == HopLinkConstants.BROADCAST_NODE_ID) {
                     return PacketValidationResult.Invalid(ValidationFailure.INVALID_ACK_REFERENCE)
                 }
                 if (packet.payload.isNotEmpty()) {
                     return PacketValidationResult.Invalid(ValidationFailure.NON_EMPTY_ACK_PAYLOAD)
+                }
+                if (packet.type == PacketType.RELAYED && packet.ttl != 1) {
+                    return PacketValidationResult.Invalid(ValidationFailure.TTL_EXCEEDS_MAX)
+                }
+            }
+
+            PacketType.PEER_ANNOUNCE -> {
+                if (packet.payload.isBlank() ||
+                    packet.payload.length > HopLinkConstants.MAX_DISPLAY_NAME_LENGTH ||
+                    !packet.payload.valueHasNoControlChars() ||
+                    packet.ackForPacketId != null
+                ) {
+                    return PacketValidationResult.Invalid(ValidationFailure.INVALID_PEER_ANNOUNCE)
                 }
             }
         }

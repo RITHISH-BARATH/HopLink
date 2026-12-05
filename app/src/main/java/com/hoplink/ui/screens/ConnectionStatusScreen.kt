@@ -27,9 +27,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.hoplink.data.local.DemoNeighborConfig
 import com.hoplink.domain.messaging.RoutingDiagnosticEvent
 import com.hoplink.domain.model.HopLinkConstants
 import com.hoplink.domain.model.NodeIdentity
+import com.hoplink.domain.routing.RoutingMetrics
 import com.hoplink.network.AdvertisedEndpointCodec
 import com.hoplink.network.ConnectionUiState
 import com.hoplink.network.PermissionManager
@@ -40,6 +42,8 @@ fun ConnectionStatusScreen(
     identity: NodeIdentity,
     uiState: ConnectionUiState,
     permissionManager: PermissionManager,
+    routingMetrics: RoutingMetrics,
+    demoConfig: DemoNeighborConfig,
     recentDiagnostics: List<RoutingDiagnosticEvent>
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -96,6 +100,30 @@ fun ConnectionStatusScreen(
 
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
+                    Text("Multi-Hop Routing Counters", style = MaterialTheme.typography.titleMedium)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text("Packets Relayed (relayedCount): ${routingMetrics.relayedCount}")
+                    Text("Duplicates Suppressed (droppedDuplicatesCount): ${routingMetrics.droppedDuplicatesCount}")
+                    Text("TTL Exhausted Drops (ttlExhaustedCount): ${routingMetrics.ttlExhaustedCount}")
+                    Text("Recipient ACKs Generated: ${routingMetrics.ackGeneratedCount}")
+                    Text("Verified ACKs Returned (ackReturnedCount): ${routingMetrics.ackReturnedCount}")
+                    Text("Blocked by Demo Filter: ${routingMetrics.blockedByFilterCount}")
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = if (demoConfig.enabled) {
+                            "Neighbor Policy: DEMO RESTRICTED (${demoConfig.allowedIdentifiers.size} allowed" +
+                                (demoConfig.roleHint?.let { ", $it" } ?: "") + ")"
+                        } else {
+                            "Neighbor Policy: ALLOW_ALL (production default)"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp)) {
                     Text("Nearby Radio & Permissions", style = MaterialTheme.typography.titleMedium)
                     Spacer(modifier = Modifier.height(8.dp))
                     Text("Permissions: ${if (permSnapshot.allGranted) "Granted" else "Missing (${permSnapshot.missingFriendlyNames.joinToString()})"}")
@@ -136,7 +164,7 @@ fun ConnectionStatusScreen(
                             style = MaterialTheme.typography.bodyMedium
                         )
                     } else {
-                        recentDiagnostics.take(15).forEach { event ->
+                        recentDiagnostics.take(20).forEach { event ->
                             Text(
                                 text = "• ${event.summary}",
                                 style = MaterialTheme.typography.labelMedium,

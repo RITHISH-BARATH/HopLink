@@ -4,6 +4,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hoplink.ui.navigation.HopLinkNavHost
 import com.hoplink.ui.theme.HopLinkTheme
@@ -15,6 +16,7 @@ class MainActivity : ComponentActivity() {
 
         val app = application as HopLinkApp
         val identityRepo = app.identityRepository
+        val demoConfigStore = app.demoNeighborConfigStore
         val connectionManager = app.connectionManager
         val permissionManager = app.permissionManager
         val messageRepository = app.messageRepository
@@ -22,20 +24,38 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val identity by identityRepo.identity.collectAsStateWithLifecycle()
+            val demoConfig by demoConfigStore.config.collectAsStateWithLifecycle()
             val connectionUiState by connectionManager.uiState.collectAsStateWithLifecycle()
             val conversations by messageRepository.conversations.collectAsStateWithLifecycle()
+            val meshPeers by messagingEngine.meshPeers.collectAsStateWithLifecycle()
+            val routingMetrics by messagingEngine.routingMetrics.collectAsStateWithLifecycle()
             val recentDiagnostics by messagingEngine.recentDiagnostics.collectAsStateWithLifecycle()
+
+            val activeFilter = remember(demoConfig) {
+                demoConfigStore.buildFilter(demoConfig)
+            }
 
             HopLinkTheme {
                 HopLinkNavHost(
                     identity = identity,
                     connectionUiState = connectionUiState,
                     conversations = conversations,
+                    meshPeers = meshPeers,
+                    routingMetrics = routingMetrics,
+                    demoConfig = demoConfig,
+                    neighborFilter = activeFilter,
                     recentDiagnostics = recentDiagnostics,
                     messageRepository = messageRepository,
                     permissionManager = permissionManager,
                     onCompleteOnboarding = { name -> identityRepo.completeOnboarding(name) },
-                    onUpdateDisplayName = { name -> identityRepo.updateDisplayName(name) },
+                    onUpdateDisplayName = { name ->
+                        identityRepo.updateDisplayName(name)
+                        messagingEngine.announcePresence(name)
+                    },
+                    onUpdateDemoConfig = { enabled, allowedIds, roleHint ->
+                        app.updateDemoNeighborConfig(enabled, allowedIds, roleHint)
+                    },
+                    onAnnouncePresence = { messagingEngine.announcePresence() },
                     onStartRadios = { connectionManager.startMeshRadios() },
                     onStopRadios = { connectionManager.stopMeshRadios() },
                     onRestartDiscovery = { connectionManager.restartDiscovery() },
