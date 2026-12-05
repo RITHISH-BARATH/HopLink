@@ -1,0 +1,45 @@
+package com.hoplink.domain.model
+
+/**
+ * Protocol-wide constants for HopLink.
+ *
+ * Shared across the pure-JVM `:routing` engine and the Android `:app` module.
+ * All phones running HopLink must use the same [SERVICE_ID] so Google Nearby
+ * Connections can discover peers belonging to this app.
+ */
+object HopLinkConstants {
+    const val SERVICE_ID: String = "com.hoplink"
+
+    /** Default maximum radio links (hops) a packet may traverse before being dropped. */
+    const val DEFAULT_TTL: Int = 5
+
+    /** Upper bound for packet TTL accepted by packet validation. */
+    const val MAX_TTL: Int = 10
+
+    /** Maximum UTF-8 byte size for a single text message payload. */
+    const val MAX_PAYLOAD_BYTES: Int = 4 * 1024
+
+    /** Maximum total UTF-8 JSON wire size accepted from Nearby Connections `Payload.BYTES`. */
+    const val MAX_WIRE_PACKET_BYTES: Int = 8 * 1024
+
+    /** Maximum character length for `packetId`, `nodeId`, and `ackForPacketId`. */
+    const val MAX_ID_LENGTH: Int = 128
+
+    /** Default lifetime (24 hours) before an undelivered packet expires. */
+    const val DEFAULT_EXPIRY_MS: Long = 24L * 60L * 60L * 1000L
+
+    /** Maximum allowed packet lifetime (7 days) to reject absurd expiry timestamps. */
+    const val MAX_EXPIRY_WINDOW_MS: Long = 7L * 24L * 60L * 60L * 1000L
+
+    /** Allowed future clock skew (5 minutes) between offline phones without NTP sync. */
+    const val MAX_CLOCK_SKEW_MS: Long = 5L * 60L * 1000L
+
+    /** Default retry spacing for unacknowledged outbound messages. */
+    const val DEFAULT_RETRY_INTERVAL_MS: Long = 15_000L
+
+    /** Default maximum transmission attempts before marking an outbound message FAILED. */
+    const val DEFAULT_MAX_RETRIES: Int = 3
+
+    /** Upper bound on buffered packets in the store-and-forward queue. */
+    const val MAX_FORWARD_QUEUE_SIZE: Int = 256
+}

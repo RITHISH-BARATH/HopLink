@@ -1,0 +1,114 @@
+package com.hoplink.domain.routing
+
+import com.hoplink.domain.model.MessageStatus
+
+/**
+ * Instruction from [MessageRouter] telling the network transport layer to send [packet]
+ * to a specific directly connected peer (`targetPeerNodeId`).
+ *
+ * The transport layer (Phase 3/4) maps `targetPeerNodeId` to Nearby Connections'
+ * temporary `endpointId` via `EndpointRegistry` and sends `PacketSerializer.encode(packet)`.
+ */
+data class TransmitCommand(
+    val targetPeerNodeId: String,
+    val packet: MeshPacket
+)
+
+/**
+ * Reason a structurally valid packet was intentionally dropped by routing rules.
+ */
+enum class DropReason {
+    INVALID_SOURCE_PEER,
+    BLOCKED_BY_NEIGHBOR_FILTER,
+    LOOP_OWN_PACKET,
+    DUPLICATE,
+    TTL_EXHAUSTED,
+    UNMATCHED_OR_SPOOFED_ACK
+}
+
+/**
+ * Outcome of creating a new outbound user text message on the local node.
+ */
+sealed interface OutboundSendResult {
+    data class Dispatched(
+        val packet: MeshPacket,
+        val status: MessageStatus,
+        val commands: List<TransmitCommand>
+    ) : OutboundSendResult
+
+    data class QueuedOffline(
+        val packet: MeshPacket,
+        val status: MessageStatus
+    ) : OutboundSendResult
+
+    data class Invalid(val reason: ValidationFailure) : OutboundSendResult
+}
+
+/**
+ * Outcome of processing an incoming packet at [MessageRouter].
+ */
+sealed interface RouteDecision {
+    /**
+     * Incoming `TEXT` packet was addressed to this node (`recipientNodeId == localNodeId`).
+     * A genuine end-to-end [generatedAck] has been created to route back to the original sender.
+     */
+    data class DeliveredText(
+        val packet: MeshPacket,
+        val generatedAck: MeshPacket,
+        val ackCommands: List<TransmitCommand>
+    ) : RouteDecision
+
+    /**
+     * Incoming `ACK` packet was addressed to this node and matched an outbound message
+     * originally sent to the ACK's sender, transitioning it to [MessageStatus.DELIVERED].
+     */
+    data class DeliveredAck(
+        val ackPacket: MeshPacket,
+        val updatedOutbound: OutboundMessageRecord
+    ) : RouteDecision
+
+    /**
+     * Packet is addressed to another node and has been decremented/incremented and
+     * scheduled for immediate forwarding to one or more eligible neighbors.
+     */
+    data class Forwarded(
+        val forwardedPacket: MeshPacket,
+        val commands: List<TransmitCommand>
+    ) : RouteDecision
+
+    /**
+     * Packet is addressed to another node with remaining TTL (`ttl > 1`), but no
+     * eligible onward peer is connected right now; stored for store-and-forward.
+     */
+    data class StoredForLaterForwarding(
+        val preparedPacket: MeshPacket
+    ) : RouteDecision
+
+    /**
+     * Packet failed wire or semantic validation (malformed, oversized, expired, ttl <= 0, etc.).
+     */
+    data class DroppedInvalid(
+        val reason: ValidationFailure,
+        val packetId: String? = null
+    ) : RouteDecision
+
+    /**
+     * Packet was dropped by routing policy (duplicate, loop, TTL exhausted on relay, neighbor filter, spoofed ACK).
+     */
+    data class Dropped(
+        val packetId: String,
+        val reason: DropReason
+    ) : RouteDecision
+}
+
+data class ExpiryCleanupSummary(
+    val expiredOutboundMessages: List<OutboundMessageRecord>,
+    val purgedSeenPacketCount: Int,
+    val purgedForwardQueueCount: Int
+)
+
+data class RetrySweepResult(
+    val retryCommands: List<TransmitCommand>,
+    val newlyFailedMessages: List<OutboundMessageRecord>,
+    val newlyExpiredMessages: List<OutboundMessageRecord>
+)

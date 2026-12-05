@@ -21,4 +21,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "HopLink"
-include(":app")
+include(":app", ":routing")

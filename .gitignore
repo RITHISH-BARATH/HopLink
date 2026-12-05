@@ -1,7 +1,7 @@
 # Gradle & Android Studio
 .gradle/
 build/
-app/build/
+**/build/
 local.properties
 *.iml
 .idea/
