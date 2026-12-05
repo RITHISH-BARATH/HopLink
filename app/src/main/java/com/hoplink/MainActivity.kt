@@ -5,7 +5,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.hoplink.network.MeshRadioStatus
 import com.hoplink.ui.navigation.HopLinkNavHost
 import com.hoplink.ui.theme.HopLinkTheme
 
@@ -16,16 +15,36 @@ class MainActivity : ComponentActivity() {
 
         val app = application as HopLinkApp
         val identityRepo = app.identityRepository
+        val connectionManager = app.connectionManager
+        val permissionManager = app.permissionManager
 
         setContent {
             val identity by identityRepo.identity.collectAsStateWithLifecycle()
+            val connectionUiState by connectionManager.uiState.collectAsStateWithLifecycle()
 
             HopLinkTheme {
                 HopLinkNavHost(
                     identity = identity,
-                    radioStatus = MeshRadioStatus(),
+                    connectionUiState = connectionUiState,
+                    permissionManager = permissionManager,
                     onCompleteOnboarding = { name -> identityRepo.completeOnboarding(name) },
-                    onUpdateDisplayName = { name -> identityRepo.updateDisplayName(name) }
+                    onUpdateDisplayName = { name -> identityRepo.updateDisplayName(name) },
+                    onStartRadios = { connectionManager.startMeshRadios() },
+                    onStopRadios = { connectionManager.stopMeshRadios() },
+                    onRestartDiscovery = { connectionManager.restartDiscovery() },
+                    onConnectEndpoint = { endpointId ->
+                        connectionManager.requestConnectionToDiscoveredPeer(endpointId)
+                    },
+                    onAcceptConnection = { endpointId ->
+                        connectionManager.acceptConnection(endpointId)
+                    },
+                    onRejectConnection = { endpointId ->
+                        connectionManager.rejectConnection(endpointId)
+                    },
+                    onDisconnectPeer = { nodeId ->
+                        connectionManager.disconnectPeer(nodeId)
+                    },
+                    onDismissError = { connectionManager.clearError() }
                 )
             }
         }

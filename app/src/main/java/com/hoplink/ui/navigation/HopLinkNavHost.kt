@@ -17,7 +17,9 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.hoplink.domain.model.NodeIdentity
-import com.hoplink.network.MeshRadioStatus
+import com.hoplink.network.ConnectionUiState
+import com.hoplink.network.PermissionManager
+import com.hoplink.ui.components.ConnectionApprovalDialog
 import com.hoplink.ui.screens.ChatScreen
 import com.hoplink.ui.screens.ConnectionStatusScreen
 import com.hoplink.ui.screens.HomeScreen
@@ -28,9 +30,18 @@ import com.hoplink.ui.screens.SettingsScreen
 @Composable
 fun HopLinkNavHost(
     identity: NodeIdentity,
-    radioStatus: MeshRadioStatus,
+    connectionUiState: ConnectionUiState,
+    permissionManager: PermissionManager,
     onCompleteOnboarding: (String) -> Unit,
-    onUpdateDisplayName: (String) -> Unit
+    onUpdateDisplayName: (String) -> Unit,
+    onStartRadios: () -> Unit,
+    onStopRadios: () -> Unit,
+    onRestartDiscovery: () -> Unit,
+    onConnectEndpoint: (String) -> Unit,
+    onAcceptConnection: (String) -> Unit,
+    onRejectConnection: (String) -> Unit,
+    onDisconnectPeer: (String) -> Unit,
+    onDismissError: () -> Unit
 ) {
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
@@ -41,6 +52,15 @@ fun HopLinkNavHost(
         HopLinkRoutes.HOME
     } else {
         HopLinkRoutes.ONBOARDING
+    }
+
+    // Surface connection approval dialog regardless of current screen tab
+    connectionUiState.pendingApprovals.firstOrNull()?.let { pending ->
+        ConnectionApprovalDialog(
+            approval = pending,
+            onAccept = onAcceptConnection,
+            onReject = onRejectConnection
+        )
     }
 
     Scaffold(
@@ -100,13 +120,26 @@ fun HopLinkNavHost(
             }
 
             composable(HopLinkRoutes.NEARBY) {
-                NearbyDevicesScreen()
+                NearbyDevicesScreen(
+                    uiState = connectionUiState,
+                    permissionManager = permissionManager,
+                    onStartRadios = onStartRadios,
+                    onStopRadios = onStopRadios,
+                    onRestartDiscovery = onRestartDiscovery,
+                    onConnectEndpoint = onConnectEndpoint,
+                    onDisconnectPeer = onDisconnectPeer,
+                    onOpenChat = { peerNodeId ->
+                        navController.navigate(HopLinkRoutes.chatRoute(peerNodeId))
+                    },
+                    onDismissError = onDismissError
+                )
             }
 
             composable(HopLinkRoutes.STATUS) {
                 ConnectionStatusScreen(
                     identity = identity,
-                    radioStatus = radioStatus
+                    uiState = connectionUiState,
+                    permissionManager = permissionManager
                 )
             }
 

@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
@@ -14,19 +16,46 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.hoplink.domain.model.HopLinkConstants
 import com.hoplink.domain.model.NodeIdentity
-import com.hoplink.network.MeshRadioStatus
+import com.hoplink.network.AdvertisedEndpointCodec
+import com.hoplink.network.ConnectionUiState
+import com.hoplink.network.PermissionManager
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConnectionStatusScreen(
     identity: NodeIdentity,
-    radioStatus: MeshRadioStatus
+    uiState: ConnectionUiState,
+    permissionManager: PermissionManager
 ) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var permSnapshot by remember { mutableStateOf(permissionManager.evaluate()) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                permSnapshot = permissionManager.evaluate()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val advertisedTag = AdvertisedEndpointCodec.encode(identity.displayName, identity.nodeId)
+    val radio = uiState.radioStatus
+
     Scaffold(
         topBar = {
             TopAppBar(title = { Text("Connection Status") })
@@ -36,23 +65,27 @@ fun ConnectionStatusScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text("Local Device", style = MaterialTheme.typography.titleMedium)
+                    Text("Local Node Identity", style = MaterialTheme.typography.titleMedium)
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text("Name: ${identity.displayName}", style = MaterialTheme.typography.bodyMedium)
-                    Spacer(modifier = Modifier.height(4.dp))
+                    Text("Display Name: ${identity.displayName}", style = MaterialTheme.typography.bodyMedium)
                     Text(
-                        text = "Node ID: ${identity.nodeId}",
+                        text = "Advertised Name: $advertisedTag",
                         style = MaterialTheme.typography.bodyMedium,
                         fontFamily = FontFamily.Monospace
                     )
-                    Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Service ID: ${HopLinkConstants.SERVICE_ID}",
+                        text = "Persistent Node ID: ${identity.nodeId}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = "Service ID: ${HopLinkConstants.SERVICE_ID} (P2P_CLUSTER)",
                         style = MaterialTheme.typography.bodyMedium,
                         fontFamily = FontFamily.Monospace
                     )
@@ -61,15 +94,42 @@ fun ConnectionStatusScreen(
 
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text("Nearby Radio", style = MaterialTheme.typography.titleMedium)
+                    Text("Nearby Radio & Permissions", style = MaterialTheme.typography.titleMedium)
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text("Advertising: ${if (radioStatus.isAdvertising) "Active" else "Off"}")
-                    Text("Discovering: ${if (radioStatus.isDiscovering) "Active" else "Off"}")
-                    Text("Connected Peers: ${radioStatus.connectedPeerCount}")
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Text("Permissions: ${if (permSnapshot.allGranted) "Granted" else "Missing (${permSnapshot.missingFriendlyNames.joinToString()})"} ")
+                    if (permSnapshot.locationToggleRequiredAndOff) {
+                        Text(
+                            text = "Location Switch: OFF (Required on Android 12 and lower)",
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    Text("Advertising: ${if (radio.isAdvertising) "Active" else "Off"}")
+                    Text("Discovering: ${if (radio.isDiscovering) "Active" else "Off"}")
+                    Text("Verified Connected Peers: ${radio.connectedPeerCount}")
+                    Text("Pending Identity Handshakes: ${radio.awaitingHandshakeCount}")
+                    Text("Discovered Unconnected Endpoints: ${uiState.discoveredEndpoints.size}")
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text("Status: ${radio.statusMessage}", style = MaterialTheme.typography.labelMedium)
+                    radio.lastError?.let { err ->
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Last Error: $err",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text("Security & Limitations", style = MaterialTheme.typography.titleMedium)
+                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = radioStatus.statusMessage,
-                        style = MaterialTheme.typography.labelMedium
+                        text = "• Connections require manual verification of Google Nearby's 4-digit authentication code on both phones.\n" +
+                            "• Nearby Connections encrypts direct peer-to-peer radio links, but intermediate relay phones in multi-hop routing handle packet headers and payloads unless end-to-end encryption is added.\n" +
+                            "• HopLink does NOT implement application-level end-to-end encryption yet.",
+                        style = MaterialTheme.typography.bodyMedium
                     )
                 }
             }
