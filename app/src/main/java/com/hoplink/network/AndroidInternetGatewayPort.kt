@@ -68,7 +68,7 @@ class AndroidInternetGatewayPort(
                 return@withContext false
             }
 
-            val jsonBodyBytes = GatewayAlertSerializer.encodeToJson(payload).encodeToByteArray()
+            val jsonBodyBytes = GatewayAlertUploadJson.encodeToJson(payload).encodeToByteArray()
             var connection: HttpURLConnection? = null
             try {
                 connection = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
